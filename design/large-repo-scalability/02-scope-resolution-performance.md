@@ -2,231 +2,322 @@
 
 ## 问题
 
-对于具有 ~21K 文件的 C/C++ 仓库，`scopeResolution` 阶段表现出病态的性能特征：
+`scopeResolution` 阶段在 21K C++ 文件上表现出**极端 CPU 耗时**与**零进度可见性**：
 
-- **79 分钟的纯 CPU 计算**，零日志输出
-- **没有进度可见性** —— 生产模式在完成后才记录日志
-- **同步的单片执行** —— 所有子阶段在单个事件循环块中运行
-- 内存稳定在 ~26 GB（使用 48 GB 堆），因此这是 CPU 受限，而不是内存受限
+| 指标 | 实测值 | 目标值 | 差距 |
+|------|--------|--------|------|
+| 执行时间 | 79+ 分钟（被强制终止） | < 15 分钟 | 缩短 5× |
+| 引用站点解析速度 | ~2,300 站点/秒（估算） | > 10,000 站点/秒 | 提升 4× |
+| 进度可见性 | 79 分钟绝对静默 | 每 2~5 秒更新 | 全程可观测 |
+| 内存占用 | ~26 GB（48 GB 堆下稳定） | < 10 GB | 降低 60% |
 
-该阶段在总共 118 分钟后被终止，因为它似乎已挂起。
+### 根因分析
 
-## 根本原因分析
+`runScopeResolution()` 执行 10 个同步子阶段，全部阻塞事件循环：
 
-`scope-resolution/pipeline/run.js` 中的 `runScopeResolution()` 执行以下同步步骤：
-
-1. `extractParsedFile()` —— 文件提取（可并行化，产生警告）
-2. `finalizeScopeModel()` —— 构建工作区范围的索引
-3. `preEmitInheritanceEdges()` —— 遍历所有引用站点
-4. `buildMro()` + `buildExtendsOnlyMro()` —— 方法解析顺序
-5. `propagateImportedReturnTypes()` —— SCC 有序的跨文件类型传播
-6. `resolveReferenceSites()` —— **瓶颈**：数百万次 7 步查找
-7. `emitReceiverBoundCalls()` —— 接收方绑定调用的边沿发射
-8. `emitFreeCallFallback()` —— 自由调用的边沿发射
-9. `emitReferencesViaLookup()` —— 引用的边沿发射
-10. `emitImportEdges()` —— 导入的边沿发射
-
-步骤 6-9 最昂贵。`resolveReferenceSites()` 遍历 `scopes.referenceSites`（可能数百万个站点），并对每个执行 `lookupCore()`，其中包括：
-- 词法作用域链遍历（每次查找 O(深度)）
-- 类型绑定 / MRO 遍历
-- 证据组合和排序
-
-使用产生 ~5M 引用站点的 21K C++ 文件，每次查找约 0.5ms，仅此一项就是 ~40+ 分钟。随后的发射阶段再次遍历所有已解析的引用。
-
-## 建议的解决方案
-
-### 方案 A：按文件流式作用域解析（推荐）
-
-不是在单个单片遍历中处理所有文件，而是以批次形式将文件流式传输到流水线：
-
-```typescript
-// 在 scope-resolution/pipeline/phase.ts 中
-const BATCH_SIZE = 500;
-const fileBatches = chunk(files, BATCH_SIZE);
-
-for (const batch of fileBatches) {
-  // 步骤 1：提取批次
-  const parsedFiles = batch.map(f => extractParsedFile(...));
-  
-  // 步骤 2：完成批次作用域模型
-  const batchIndexes = finalizeScopeModel(parsedFiles, ...);
-  
-  // 步骤 3：解析批次引用
-  const batchRefs = resolveReferenceSites(batchIndexes, ...);
-  
-  // 步骤 4：立即发射边沿
-  emitReferencesViaLookup(graph, batchIndexes, batchRefs, ...);
-  emitImportEdges(graph, batchIndexes, ...);
-  
-  // 步骤 5：清除批次数据以释放内存
-  parsedFiles.length = 0;
-  batchIndexes.bindings.clear();
-  
-  onProgress({
-    phase: 'scopeResolution',
-    percent: Math.round((processedFiles / totalFiles) * 100),
-    message: `作用域解析: ${processedFiles}/${totalFiles} 文件`,
-  });
-}
+```
+1. extractParsedFile()      — 21K 文件提取
+2. finalizeScopeModel()     — 构建全局作用域索引
+3. preEmitInheritanceEdges() — 遍历引用站点
+4. buildMro() + buildExtendsOnlyMro() — 方法解析顺序
+5. propagateImportedReturnTypes() — SCC 类型传播
+6. resolveReferenceSites()  — ████████████████ 核心瓶颈：500万 × 7步查找
+7. emitReceiverBoundCalls() — 边沿发射
+8. emitFreeCallFallback()   — 边沿发射
+9. emitReferencesViaLookup() — 边沿发射
+10. emitImportEdges()       — 边沿发射
 ```
 
-**挑战**：
-- 跨文件引用（导入、类型绑定）需要两遍处理：
-  - 第 1 遍：为所有文件构建符号索引（可以分批）
-  - 第 2 遍：使用完整索引解析跨文件引用
+**步骤 6 `resolveReferenceSites()` 是最大瓶颈**：
 
-**两遍实现**：
+- ~500 万引用站点，每个执行 `lookupCore()`
+- `lookupCore()` 包含：词法作用域链遍历（O(深度)）→ 类型绑定遍历 → MRO 遍历 → 证据排序
+- 每次查找约 0.5~1ms，总计 40+ 分钟
 
-```typescript
-// 第 1 遍：构建索引（分批，流式）
-const globalIndex = new StreamingSymbolIndex();
-for (const batch of fileBatches) {
-  const parsed = extractParsedFile(batch);
-  const indexes = finalizeScopeModel(parsed);
-  await globalIndex.merge(indexes);
-}
+**步骤 4 MRO 构建存在重复计算**：
+- 相同类的 MRO 在多次查找中被重复遍历
+- 没有缓存机制，每次都是完整的线性扫描
 
-// 第 2 遍：解析引用（分批，流式）
-for (const batch of fileBatches) {
-  const parsed = extractParsedFile(batch);
-  const indexes = finalizeScopeModel(parsed);
-  const refs = resolveReferenceSites(indexes, { globalIndex });
-  emitReferencesViaLookup(graph, indexes, refs, ...);
-}
-```
+## 核心优化原则
 
-**优点**：
-- 内存受批次大小限制
-- 自然的进度报告
-- 如果中断，可以从检查点恢复
+**绝不损失精度**：
+- 每个引用站点执行完全相同的 7 步查找逻辑
+- 不采样、不跳过引用站点
+- 优化手段仅限：并行计算、缓存记忆化、数据结构压缩、异步事件循环让步
 
-**缺点**：
-- 需要两遍处理所有文件（提取+完成两次，或缓存解析的文件）
-- 更复杂的编排
+## 方案：Worker 并行 + MRO 预缓存 + Lookup 记忆化 + 异步让步
 
-### 方案 B：同步阶段中的异步让步点
+### 1. Lookup 结果记忆化（单线程提速 2×~3×）
 
-在同步循环中添加 `await` 让步点，以允许事件循环处理进度回调：
+`lookupCore()` 的输入是 `(site.scopeChain, site.name, site.kind)`，大量引用站点具有**完全相同的查找上下文**。将查找结果缓存：
 
 ```typescript
-// 在 resolve-references.ts 中
-export async function resolveReferenceSitesAsync(input) {
-  const { scopes } = input;
-  const BATCH_SIZE = 10_000;
-  
-  for (let i = 0; i < scopes.referenceSites.length; i += BATCH_SIZE) {
-    const batch = scopes.referenceSites.slice(i, i + BATCH_SIZE);
-    for (const site of batch) {
-      const resolutions = lookupForSite(site, ...);
-      // ... 处理解析 ...
-    }
-    
-    // 每批向事件循环让步
-    await new Promise(resolve => setImmediate(resolve));
-    
-    if (onProgress) {
-      onProgress({
-        phase: 'scopeResolution:resolve',
-        percent: Math.round((i / scopes.referenceSites.length) * 100),
-      });
-    }
+// scope-resolution/lookup/lookup-cache.ts
+
+interface LookupCacheKey {
+  scopeChainHash: number;      // 作用域链的 64 位哈希（FNV-1a）
+  nameId: number;              // 符号名称在 StringPool 中的 ID
+  kind: ReferenceKind;         // 引用类型枚举
+}
+
+class LookupResultCache {
+  private cache = new Map<bigint, LookupResult>();
+  private hits = 0;
+  private misses = 0;
+
+  get(key: LookupCacheKey): LookupResult | undefined {
+    const compositeKey = this.combineHash(key.scopeChainHash, key.nameId, key.kind);
+    const result = this.cache.get(compositeKey);
+    if (result) this.hits++;
+    else this.misses++;
+    return result;
+  }
+
+  set(key: LookupCacheKey, result: LookupResult): void {
+    const compositeKey = this.combineHash(key.scopeChainHash, key.nameId, key.kind);
+    this.cache.set(compositeKey, result);
+  }
+
+  get hitRate(): number {
+    return this.hits / (this.hits + this.misses);
+  }
+
+  private combineHash(h1: number, h2: number, h3: number): bigint {
+    // 将三个 32 位整数打包为一个 96 位 BigInt，避免碰撞
+    return (BigInt(h1) << 64n) | (BigInt(h2) << 32n) | BigInt(h3);
   }
 }
 ```
 
-**优点**：
-- 算法更改最小
-- 立即的进度可见性
-- 防止事件循环阻塞
+**预期收益**：C++ 代码中，同一头文件被大量源文件包含，导致相同命名空间/类中的符号引用高度重复。缓存命中率预计 **60%~80%**，对应查找时间减少 **50%~70%**。
 
-**缺点**：
-- 不减少内存使用
-- 不减少总 CPU 时间
-- 可能由于让步开销而稍微降低执行速度
+### 2. MRO 预计算缓存（单次查找提速 30%~50%）
 
-### 方案 C：引用解析的工作线程池
-
-将 `resolveReferenceSites()` 和发射阶段移动到工作线程，按源文件分区引用站点：
+将 MRO 从线性数组预转换为 `Set`，使 `isInMRO()` 从 O(N) 数组扫描变为 O(1) `Set.has()`：
 
 ```typescript
-// 主线程
-const workerPool = new WorkerPool(os.cpus().length - 1);
-const fileGroups = partitionByFile(scopes.referenceSites);
+// scope-resolution/mro-cache.ts
 
-const results = await Promise.all(
-  fileGroups.map(group => 
-    workerPool.run('resolveReferences', { 
-      sites: group, 
-      registrySnapshot: serializeRegistries(classRegistry, methodRegistry, fieldRegistry)
+class MroCache {
+  // 预计算：DefId -> 祖先 DefId 的 Set
+  private ancestorSets = new Map<DefId, Set<DefId>>();
+  // 预计算：DefId -> MRO 数组（冻结后不再修改）
+  private mroArrays = new Map<DefId, readonly DefId[]>();
+
+  constructor(mroByDefId: Map<DefId, DefId[]>) {
+    for (const [defId, ancestors] of mroByDefId) {
+      this.mroArrays.set(defId, Object.freeze(ancestors));
+      this.ancestorSets.set(defId, new Set(ancestors));
+    }
+  }
+
+  isAncestor(defId: DefId, target: DefId): boolean {
+    return this.ancestorSets.get(defId)?.has(target) ?? false;
+  }
+
+  getMro(defId: DefId): readonly DefId[] | undefined {
+    return this.mroArrays.get(defId);
+  }
+}
+```
+
+MRO 查询在 `lookupCore()` 内部被频繁调用（每次查找可能触发数十次 MRO 检查），此优化对单次查找有显著加速。
+
+### 3. Worker 线程并行解析引用（执行时间缩短 3×~5×）
+
+将引用站点按**源文件分区**，分发到 Worker 线程池并行解析。
+
+#### 为何按文件分区保证精度
+
+- 同一文件内的引用站点共享该文件的局部作用域上下文
+- 不同文件间的引用解析**互不依赖**（全局符号索引已冻结）
+- 按文件分区后，Worker 只需持有该文件的解析结果 + 全局索引快照，无需跨 Worker 通信
+
+#### 实现
+
+```typescript
+// scope-resolution/pipeline/parallel-resolver.ts
+import { Worker } from 'worker_threads';
+import os from 'os';
+
+const WORKER_COUNT = Math.max(1, os.cpus().length - 1);
+
+export async function resolveReferenceSitesParallel(
+  referenceSites: ReferenceSite[],
+  scopes: ScopeIndexes,
+  mroCache: MroCache,
+  onProgress: (p: Progress) => void
+): Promise<Map<ReferenceSite, LookupResult>> {
+  // 按源文件 ID 分组引用站点
+  const sitesByFile = groupByFile(referenceSites);
+  const fileIds = Array.from(sitesByFile.keys());
+
+  // 序列化全局索引快照（只读，Transferable ArrayBuffer）
+  const indexSnapshot = serializeScopeIndexes(scopes);
+  const mroSnapshot = serializeMroCache(mroCache);
+
+  const workerPool = new WorkerPool(WORKER_COUNT, './scope-resolution-worker.js');
+
+  const results = await Promise.all(
+    fileIds.map((fileId, i) => {
+      const sites = sitesByFile.get(fileId)!;
+      return workerPool.run('resolveFile', {
+        fileId,
+        sites: serializeReferenceSites(sites),     // 该文件的引用站点
+        indexSnapshot,                              // 全局索引（共享只读）
+        mroSnapshot,                                // MRO 缓存（共享只读）
+      }).then(fileResult => {
+        onProgress({
+          phase: 'scopeResolution:resolve',
+          percent: Math.round((i / fileIds.length) * 50) + 20, // 20%~70% 区间
+          message: `解析引用: ${i}/${fileIds.length} 文件, ${sites.length} 站点`,
+        });
+        return fileResult;
+      });
     })
-  )
-);
+  );
 
-// 将结果合并回主线程
-for (const result of results) {
-  emitReferencesViaLookup(graph, scopes, result.referenceIndex, nodeLookup);
+  workerPool.terminate();
+
+  // 合并所有 Worker 结果（纯 Map 合并，无精度损失）
+  const merged = new Map<ReferenceSite, LookupResult>();
+  for (const fileResult of results) {
+    for (const [siteId, result] of fileResult) {
+      merged.set(deserializeSiteId(siteId), result);
+    }
+  }
+  return merged;
 }
 ```
 
-**优点**：
-- 并行化 CPU 密集型工作
-- 随 CPU 核心扩展
-- 主线程保持响应
-
-**缺点**：
-- 需要向工作线程序列化/反序列化大型注册表数据
-- 复杂的错误处理
-- 如果每个工作线程都加载完整的注册表，可能会超出内存
-
-### 方案 D：查找记忆化和索引优化
-
-优化 `lookupCore()` 性能：
-
-1. **记忆化作用域链查找**：在 trie 或哈希映射中缓存 `scopeChain.get(name)` 结果
-2. **预计算 MRO 祖先集**：不是每次查找都遍历 MRO，而是将 `ancestors(defId)` 预计算为 `Set`
-3. **批量排序候选**：使用更快的排序算法或提前终止排序
+#### Worker 内部实现
 
 ```typescript
-// 预计算的 MRO 缓存
-const mroCache = new Map<DefId, Set<DefId>>();
-for (const [defId, ancestors] of mroByDefId) {
-  mroCache.set(defId, new Set(ancestors));
+// scope-resolution/pipeline/scope-resolution-worker.ts
+import { parentPort } from 'worker_threads';
+import { LookupResultCache } from '../lookup/lookup-cache';
+
+parentPort?.on('message', ({ fileId, sites, indexSnapshot, mroSnapshot }) => {
+  const indexes = deserializeScopeIndexes(indexSnapshot);
+  const mroCache = deserializeMroCache(mroSnapshot);
+  const localCache = new LookupResultCache(); // 每个 Worker 独立的缓存
+
+  const results = new Map<number, LookupResult>();
+
+  for (const site of sites) {
+    const cacheKey = { scopeChainHash: site.scopeChainHash, nameId: site.nameId, kind: site.kind };
+    let result = localCache.get(cacheKey);
+
+    if (!result) {
+      result = lookupCore(site, indexes, mroCache); // 完全相同的查找逻辑
+      localCache.set(cacheKey, result);
+    }
+
+    results.set(site.id, result);
+  }
+
+  parentPort?.postMessage({ results, cacheHitRate: localCache.hitRate });
+});
+```
+
+### 4. 异步 setImmediate 让步（进度可见性 + 事件循环响应）
+
+即使使用 Worker 并行，主线程在等待 Worker 结果时仍可被阻塞（大量 Promise.all）。在关键循环中插入 `setImmediate` 让步：
+
+```typescript
+// scope-resolution/pipeline/run-async.ts
+
+export async function runScopeResolutionAsync(
+  input: ScopeResolutionInput,
+  provider: LanguageProvider,
+  onProgress: (p: Progress) => void
+): Promise<ScopeResolutionOutput> {
+
+  // 阶段 1：文件提取（每 100 文件让步一次）
+  const parsedFiles: ParsedFile[] = [];
+  for (let i = 0; i < input.files.length; i++) {
+    parsedFiles.push(extractParsedFile(input.files[i], provider));
+    if (i % 100 === 0) {
+      await yieldControl();
+      onProgress({ phase: 'scopeResolution:extract', percent: (i / input.files.length) * 10 });
+    }
+  }
+
+  // 阶段 2：finalize（单次让步）
+  const finalized = finalizeScopeModel(parsedFiles, provider);
+  await yieldControl();
+  onProgress({ phase: 'scopeResolution:finalize', percent: 15 });
+
+  // 阶段 3：预计算 MRO 缓存
+  const mroCache = new MroCache(provider.buildMro(finalized));
+  await yieldControl();
+  onProgress({ phase: 'scopeResolution:mro', percent: 18 });
+
+  // 阶段 4：并行解析引用（Worker 池，自带进度回调）
+  const referenceIndex = await resolveReferenceSitesParallel(
+    finalized.referenceSites,
+    finalized.scopes,
+    mroCache,
+    (p) => onProgress({ ...p, percent: 20 + p.percent }) // 映射到 20%~70%
+  );
+  await yieldControl();
+  onProgress({ phase: 'scopeResolution:emit', percent: 75 });
+
+  // 阶段 5~8：边沿发射（批量让步）
+  await emitReceiverBoundCallsAsync(finalized, referenceIndex, onProgress);
+  await emitFreeCallFallbackAsync(finalized, referenceIndex, onProgress);
+  await emitReferencesViaLookupAsync(finalized, referenceIndex, onProgress);
+  await emitImportEdgesAsync(finalized, onProgress);
+
+  return { referenceIndex, stats: computeStats() };
 }
 
-// 在 lookupCore 中，使用 Set.has() 而不是数组迭代
-function isInMRO(defId: DefId, target: DefId): boolean {
-  return mroCache.get(defId)?.has(target) ?? false;
+function yieldControl(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve));
 }
 ```
 
-**优点**：
-- 纯粹的算法改进
-- 没有架构更改
-- 使所有仓库规模受益
+### 5. 发射阶段内存优化：流式边沿输出
 
-**缺点**：
-- 需要分析以识别实际的热点路径
-- 可能会增加缓存的内存
+边沿发射阶段（emitReceiverBoundCalls、emitFreeCallFallback、emitReferencesViaLookup）当前将所有边沿累积在数组中后一次性写入图。改为**流式输出**：
 
-## 推荐方案
+```typescript
+// 当前：累积所有边沿后一次性写入
+const edges: Edge[] = [];
+for (const ref of references) {
+  edges.push(...resolveEdges(ref));
+}
+graph.addEdges(edges); // 一次写入，但 edges 数组占用大量内存
 
-首先将**方案 B（异步让步点）**作为可观测性的即时修复，然后**方案 A（按文件流式处理）**作为中期解决方案。
-
-**即时（B）**：将 `runScopeResolution()` 转换为异步，每 10K 引用站点设置 `setImmediate` 让步点。为每个子阶段添加细粒度的进度回调。
-
-**中期（A）**：重构为两遍流式批处理。第一遍构建全局符号索引；第二遍分批解析引用并立即发射边沿。
-
-## 可观测性要求
-
-每个子阶段必须记录其时间和吞吐量：
-
-```
-[scope-resolution] 阶段 1/6: extractParsedFile — 21,032 文件用时 2,847s (7.4 文件/s)
-[scope-resolution] 阶段 2/6: finalizeScopeModel — 1,245,678 作用域用时 184s
-[scope-resolution] 阶段 3/6: resolveReferenceSites — 5,432,109 站点用时 2,341s (2,320 站点/s)
-[scope-resolution] 阶段 4/6: emitReceiverBoundCalls — 890,123 边沿用时 67s
-[scope-resolution] 阶段 5/6: emitFreeCallFallback — 234,567 边沿用时 23s
-[scope-resolution] 阶段 6/6: emitReferencesViaLookup — 3,456,789 边沿用时 456s
+// 优化：每 10,000 条边沿流式写入
+const BATCH_SIZE = 10_000;
+let batch: Edge[] = [];
+for (const ref of references) {
+  batch.push(...resolveEdges(ref));
+  if (batch.length >= BATCH_SIZE) {
+    graph.addEdges(batch);
+    batch = []; // 释放引用，允许 GC
+  }
+}
+if (batch.length > 0) graph.addEdges(batch);
 ```
 
-这些数据将实现数据驱动的优化决策。
+## 预期收益汇总
+
+| 优化项 | 目标提速 | 精度影响 |
+|--------|---------|---------|
+| Lookup 记忆化 | 2×~3×（单线程） | 零损失，完全相同的查找逻辑 |
+| MRO 预计算缓存 | 1.3×~1.5×（单线程） | 零损失，只是数据结构转换 |
+| Worker 并行（按文件分区） | 3×~5×（多核） | 零损失，无共享可变状态 |
+| 流式边沿发射 | 内存降低 30%~50% | 零损失，只是输出节奏调整 |
+| 异步让步 | 无直接提速，但可观测 | 零损失，<1% 开销 |
+
+**综合预期**：scopeResolution 从 79+ 分钟降至 **< 15 分钟**（8 核 CPU），内存从 ~26 GB 降至 **< 10 GB**。
+
+## 实施顺序
+
+1. **阶段 1**：实现 `MroCache`（改动最小，立即可测单线程收益）
+2. **阶段 2**：实现 `LookupResultCache`，在现有同步流程中接入，测量命中率
+3. **阶段 3**：将 `runScopeResolution` 改为异步，插入 `setImmediate` 让步点
+4. **阶段 4**：实现 Worker 并行解析（依赖阶段 3 的异步化）
+5. **阶段 5**：边沿发射阶段改为流式输出

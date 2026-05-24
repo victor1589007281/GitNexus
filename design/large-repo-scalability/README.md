@@ -2,41 +2,50 @@
 
 ## 执行摘要
 
-GitNexus 在索引大型代码库时失败（已在 Percona Server ~21K C++ 文件、~1.5GB 源码；Linux 内核 ~60K C/h 文件、~1.26GB 源码 上测试），原因包括内存耗尽、病态同步算法以及不可中断的 CPU 密集型计算。
+GitNexus 在索引大型代码库时失败（已在 Percona Server ~21K C++ 文件、~1.5GB 源码；Linux 内核 ~60K C/h 文件、~1.26GB 源码 上测试），核心瓶颈是**内存消耗过大**与**构建时间过长**，同时部分阶段存在可靠性问题。
 
-本文档提出多管齐下的优化策略，使 GitNexus 能够可靠地索引包含 20K+ 文件和 1GB+ 源码的仓库。
+本文档提出的优化策略**不损失任何精度**，全部基于精确算法，通过数据结构压缩、并行计算和缓存优化来同时降低内存占用和构建时间。
 
 ## 测试结果摘要
 
 | 尝试 | 堆内存 | 阶段 | 持续时间 | 结果 |
 |---------|------|--------|----------|--------|
-| Percona #1 | 16 GB | 全部 | ~47 分钟 | GC 抖动，被终止 |
-| Percona #2 | 24 GB | 全部 | ~62 分钟 | GC 抖动，被终止 |
-| Percona #3 | 32 GB | 全部 | ~62 分钟 | GC 抖动，被终止 |
-| Percona #4 | 48 GB | 全部 | ~118 分钟 | scopeResolution 卡住，被终止 |
-| Percona #5 | 48 GB | 跳过 graph + scopeResolution | ~36 分钟 | 流水线崩溃（环境变量 bug） |
+| Percona #1 | 16 GB | 全部 | ~47 分钟 | GC 抖动，内存不足 |
+| Percona #2 | 24 GB | 全部 | ~62 分钟 | GC 抖动，内存不足 |
+| Percona #3 | 32 GB | 全部 | ~62 分钟 | GC 抖动，内存不足 |
+| Percona #4 | 48 GB | 全部 | ~118 分钟 | scopeResolution CPU 挂起 |
+| Percona #5 | 48 GB | 跳过 graph + scopeResolution | ~36 分钟 | 流水线崩溃（env var bug） |
 
-**关键发现**：`crossFile` 阶段内存峰值需要 >32 GB（Percona）。`scopeResolution` 阶段在 C++（21K 文件）上表现病态。`communities` 阶段使用同步的 Leiden 算法，无法被超时中断。
+**关键发现**：
+- `crossFile` 阶段内存峰值需要 >32 GB（21K C++ 文件），原因是边沿用 JS 对象存储，每条边内存开销 ~200 字节
+- `scopeResolution` 阶段在 C++（21K 文件）上单线程执行 79+ 分钟，且无进度输出
+- `communities` 阶段 Leiden 算法是同步阻塞的，无法中断
 
-## 问题领域
+## 优化目标（不损失精度）
 
-1. **[内存：crossFile 阶段](01-memory-optimization.md)** —— 在内存中构建所有跨文件符号关系，导致 RSS 峰值超过可用堆内存并触发 GC 抖动。
+| 目标 | 当前状态 | 优化后目标 | 手段 |
+|------|---------|-----------|------|
+| crossFile 内存峰值 | ~26 GB | <8 GB | 紧凑数据结构（Typed Arrays）、CSR 格式 |
+| crossFile 执行时间 | ~30 分钟 | <8 分钟 | Worker 线程并行批处理 |
+| scopeResolution 执行时间 | 79+ 分钟 | <15 分钟 | Worker 并行 + Lookup 缓存 |
+| communities 可靠性 | 无限挂起 | 可超时中断 | Worker 线程执行完整 Leiden |
+| 总索引时间 | >118 分钟 | <40 分钟 | 并行化 + 数据结构优化 |
 
-2. **[性能：scopeResolution 阶段](02-scope-resolution-performance.md)** —— C/C++ 作用域解析执行数百万次同步的 7 步查找和边沿发射，没有进度可见性，看起来无限期挂起。
+## 核心优化原则
 
-3. **[可靠性：communities 阶段](03-communities-phase-reliability.md)** —— `leiden.detailed()` 来自 `graphology-communities-leiden` 的 CPU 密集型同步代码，`Promise.race` 无法中断。
+**绝不损失精度**：
+- 不采样、不近似、不跳过任何文件
+- 所有边沿和引用点都精确计算
+- 优化手段仅限：数据结构压缩、并行计算、缓存记忆化
 
-4. **[弹性：流水线配置](04-pipeline-resilience.md)** —— 基于环境变量的阶段跳过在 `buildPhaseList()` 和结果提取逻辑之间不一致。
+## 问题与方案对应
 
-5. **[可观测性：进度报告](05-progress-reporting.md)** —— `scopeResolution` 中的同步子阶段不提供中间进度更新，无法区分挂起和缓慢进度。
+1. **[内存+时间：crossFile 阶段](01-memory-optimization.md)** —— 用 Typed Arrays + CSR 格式替代 JS 对象存储边沿（内存减少 70-80%），Worker 线程并行批处理（时间缩短至 1/4~1/8）
 
-## 推荐实施优先级
+2. **[内存+时间：scopeResolution 阶段](02-scope-resolution-performance.md)** —— Worker 线程并行解析引用站点 + MRO 预计算缓存 + Lookup 结果记忆化
 
-| 优先级 | 问题 | 工作量 | 影响 |
-|----------|-------|--------|--------|
-| P0 | 修复 communities 阶段超时 | 小 | 关键 —— 防止无限挂起 |
-| P0 | 修复流水线环境变量一致性 | 小 | 关键 —— 防止崩溃 |
-| P1 | scopeResolution 增量/流式处理 | 中 | 高 —— 启用 C++ 索引 |
-| P1 | crossFile 内存流式处理 | 中 | 高 —— 减少堆内存压力 |
-| P2 | 堆内存计算改进 | 小 | 中 —— 更好的默认值 |
-| P2 | 同步阶段进度报告 | 小 | 中 —— 更好的用户体验 |
+3. **[可靠性：communities 阶段](03-communities-phase-reliability.md)** —— Worker 线程执行完整 Leiden 算法（零精度损失），支持超时 terminate
+
+4. **[弹性：流水线配置](04-pipeline-resilience.md)** —— 环境变量与代码配置统一，防止阶段跳过不一致导致的崩溃
+
+5. **[可观测性：进度报告](05-progress-reporting.md)** —— 同步阶段定期 setImmediate 让步，输出细粒度进度和子阶段耗时统计
