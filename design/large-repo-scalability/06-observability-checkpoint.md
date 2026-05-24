@@ -319,6 +319,438 @@ gitnexus index --repo /path/to/repo --clean   // 仅清除 checkpoint 文件，�
 - checkpoint 保留最近 3 次成功的索引
 - 超过 7 天的旧 checkpoint 自动删除
 
+## 方案四：细粒度增量 Checkpoint（内存大户 + 长耗时阶段）
+
+阶段级 checkpoint 对于 scan/structure 等短阶段足够，但对于 **crossFile**（~30 分钟，~26GB 峰值）和 **scopeResolution**（~79 分钟，~26GB 峰值），崩溃后需要重跑整个阶段仍然代价巨大。必须将 checkpoint 粒度细化到**阶段内部的批次/子阶段/引用站点**。
+
+### 核心思想
+
+- **内存大户阶段**：每处理完一个批次就立即释放该批次内存 + 保存进度，崩溃后只重跑剩余批次
+- **长耗时阶段**：每个子阶段完成后保存中间状态，崩溃后从上一个完成的子阶段恢复
+- **幂等单元**：每个 checkpoint 单元必须是幂等的——重复执行同一单元不会产生重复数据
+
+### Checkpoint 数据结构扩展
+
+```typescript
+interface PhaseCheckpoint {
+  phaseName: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  startedAt?: number;
+  completedAt?: number;
+  outputKey: string;
+  checksum: string;
+  metrics?: PhaseMetrics;
+
+  // === 新增：细粒度增量进度 ===
+  subProgress?: SubProgressCheckpoint;
+}
+
+interface SubProgressCheckpoint {
+  // 当前正在执行的子阶段名称
+  currentSubPhase: string;
+  // 已完成的单元 ID 集合（批次号、文件 ID、引用站点范围等）
+  completedUnits: Set<string>;
+  // 部分完成单元的进度（如：当前批次已处理 47/500 文件）
+  partialUnit?: {
+    unitId: string;
+    processed: number;
+    total: number;
+  };
+  // 中间状态存储位置（如：resolve 的 SQLite 路径、FileEdgeSink 路径）
+  intermediateStateKey: string;
+}
+```
+
+### 1. crossFile 阶段：批次级 Checkpoint
+
+crossFile 将 21K 文件切分为约 42 个批次（每批 500 文件）。批次级 checkpoint 确保崩溃后只重跑未完成的批次。
+
+#### 实现
+
+```typescript
+// core/ingestion/pipeline-phases/cross-file-checkpoint.ts
+
+interface CrossFileCheckpointState {
+  totalFiles: number;
+  batchSize: number;
+  completedBatchIds: number[];    // 已完成的批次索引 [0, 1, 3, 4, ...]
+  edgeSinkPath: string;           // FileEdgeSink 文件路径（追加模式，崩溃不丢失）
+}
+
+class CrossFileCheckpointManager {
+  private readonly checkpointStore: CheckpointStore;
+  private readonly phaseName = 'crossFile';
+
+  async saveBatchProgress(
+    checkpoint: Checkpoint,
+    batchId: number,
+    edgeSinkPath: string,
+    totalFiles: number
+  ): Promise<void> {
+    const phaseCp = checkpoint.phases.get(this.phaseName)!;
+    const existing = phaseCp.subProgress as CrossFileCheckpointState | undefined;
+
+    const completedBatchIds = existing
+      ? [...existing.completedBatchIds, batchId]
+      : [batchId];
+
+    phaseCp.subProgress = {
+      currentSubPhase: 'edgeResolution',
+      completedUnits: new Set(completedBatchIds.map(String)),
+      intermediateStateKey: edgeSinkPath,
+    } as unknown as SubProgressCheckpoint;
+
+    // 同时保存细粒度状态到独立 JSON（加速恢复，无需读取完整 checkpoint）
+    await fs.promises.writeFile(
+      `${edgeSinkPath}.progress.json`,
+      JSON.stringify({ completedBatchIds, totalFiles })
+    );
+
+    await this.checkpointStore.save(checkpoint);
+  }
+
+  async getRemainingBatches(
+    checkpoint: Checkpoint,
+    allFiles: ScannedFile[]
+  ): Promise<{ completed: number; remaining: ScannedFile[][] }> {
+    const phaseCp = checkpoint.phases.get(this.phaseName);
+    if (!phaseCp?.subProgress) {
+      return { completed: 0, remaining: chunk(allFiles, BATCH_SIZE) };
+    }
+
+    const state = phaseCp.subProgress as unknown as CrossFileCheckpointState;
+    const completedSet = new Set(state.completedBatchIds);
+    const allBatches = chunk(allFiles, BATCH_SIZE);
+
+    const remaining = allBatches.filter((_, i) => !completedSet.has(i));
+    return { completed: completedSet.size, remaining };
+  }
+
+  async recoverEdgeSink(checkpoint: Checkpoint): Promise<FileEdgeSink> {
+    const state = checkpoint.phases.get(this.phaseName)?.subProgress as unknown as CrossFileCheckpointState;
+    return new FileEdgeSinkFromExisting(state.edgeSinkPath);
+  }
+}
+
+// 在 crossFile 阶段执行中使用
+export async function runCrossFileWithCheckpoint(
+  files: ScannedFile[],
+  symbolIndex: CompactSymbolIndex,
+  checkpoint: Checkpoint,
+  onProgress: (p: Progress) => void
+): Promise<CompactEdgeStore> {
+  const cpManager = new CrossFileCheckpointManager();
+  const { completed, remaining } = await cpManager.getRemainingBatches(checkpoint, files);
+  const sink = await cpManager.recoverEdgeSink(checkpoint);
+
+  logger.info(`crossFile 恢复: ${completed} 批次已完成, ${remaining.length} 批次待处理`);
+
+  const workerPool = new WorkerPool(WORKER_COUNT, './cross-file-worker.js');
+
+  // 只分发剩余批次
+  for (let i = 0; i < remaining.length; i++) {
+    const batch = remaining[i];
+    const globalBatchId = completed + i; // 全局批次号，用于 checkpoint
+
+    const result = await workerPool.run('resolveBatch', {
+      files: batch,
+      symbolIndexSnapshot: symbolIndex.exportSnapshot(),
+    });
+
+    await sink.appendBatch(result);
+
+    // 每完成一个批次立即保存 checkpoint
+    await cpManager.saveBatchProgress(checkpoint, globalBatchId, sink.filePath, files.length);
+
+    onProgress({
+      phase: 'crossFile',
+      percent: Math.round(((completed + i + 1) / Math.ceil(files.length / BATCH_SIZE)) * 100),
+      message: `跨文件解析: 批次 ${globalBatchId + 1}/${Math.ceil(files.length / BATCH_SIZE)} 完成`,
+    });
+  }
+
+  workerPool.terminate();
+  return sink;
+}
+```
+
+#### 崩溃恢复示例
+
+```
+crossFile 执行中:
+  批次 0 ✓ → checkpoint saved (batchIds=[0])
+  批次 1 ✓ → checkpoint saved (batchIds=[0,1])
+  批次 2 ✓ → checkpoint saved (batchIds=[0,1,2])
+  批次 3 处理中 → OOM 崩溃
+
+恢复时:
+  completedBatchIds = [0,1,2]
+  edgeSink 已包含批次 0~2 的边沿（追加文件不丢失）
+  剩余批次 = [4, 5, ... 41]（批次 3 需要重跑）
+  重跑批次 3 后继续批次 4~41
+```
+
+### 2. parse 阶段：文件级 Checkpoint
+
+parse 阶段每个文件独立解析，天然适合文件级 checkpoint。
+
+```typescript
+interface ParseCheckpointState {
+  totalFiles: number;
+  completedFileIds: string[];     // 已完成文件的 sha256 或路径哈希
+  parsedFilesDbKey: string;       // LadybugDB 中已解析文件的 batch key
+}
+
+class ParseCheckpointManager {
+  async saveFileProgress(
+    checkpoint: Checkpoint,
+    fileId: string,
+    parsedFile: ParsedFile
+  ): Promise<void> {
+    const phaseCp = checkpoint.phases.get('parse')!;
+    const state = (phaseCp.subProgress?.intermediateStateKey)
+      ? await this.loadState(phaseCp.subProgress.intermediateStateKey)
+      : { completedFileIds: [], dbKey: null };
+
+    state.completedFileIds.push(fileId);
+
+    // 每 100 个文件批量写入 DB + 保存 checkpoint
+    if (state.completedFileIds.length % 100 === 0) {
+      await db.insertParsedFiles(state.buffer);
+      state.buffer = [];
+      await this.saveCheckpoint(checkpoint, state);
+    }
+  }
+
+  getRemainingFiles(
+    checkpoint: Checkpoint,
+    allFiles: ScannedFile[]
+  ): ScannedFile[] {
+    const phaseCp = checkpoint.phases.get('parse');
+    if (!phaseCp?.subProgress) return allFiles;
+
+    const state = phaseCp.subProgress as unknown as ParseCheckpointState;
+    const completedSet = new Set(state.completedFileIds);
+    return allFiles.filter(f => !completedSet.has(computeFileId(f)));
+  }
+}
+```
+
+### 3. scopeResolution 阶段：子阶段级 + 引用站点级 Checkpoint
+
+scopeResolution 有 6 个子阶段，每个子阶段的输出都是下一子阶段的输入。最关键的瓶颈是 `resolveReferenceSites`（~500 万站点，40+ 分钟）。
+
+#### 子阶段级 checkpoint
+
+```
+scopeResolution 内部状态机:
+
+[未开始]
+  → extract ✓ → checkpoint (parsedFiles 数组快照)
+  → finalize ✓ → checkpoint (scopeIndexes 快照)
+  → mro ✓ → checkpoint (mroCache 快照)
+  → resolve → 引用站点级 checkpoint (每 100K 站点)
+  → emitReceiverBoundCalls ✓ → checkpoint
+  → emitFreeCallFallback ✓ → checkpoint
+  → emitReferencesViaLookup ✓ → checkpoint
+  → emitImportEdges ✓ → 阶段完成
+```
+
+#### 引用站点级 checkpoint（核心优化）
+
+```typescript
+// scope-resolution/checkpoint/resolve-checkpoint.ts
+
+interface ResolveCheckpointState {
+  totalSites: number;
+  resolvedSitesDbPath: string;    // SQLite 路径，存储已解析的站点
+  lastProcessedIndex: number;     // 最后一个成功处理的引用站点索引
+}
+
+class ResolveCheckpointManager {
+  private readonly db: sqlite3.Database;
+  private readonly dbPath: string;
+
+  constructor(tmpDir: string) {
+    this.dbPath = path.join(tmpDir, 'resolved-sites.sqlite');
+    this.db = new sqlite3.Database(this.dbPath);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS resolved_sites (
+        site_hash TEXT PRIMARY KEY,   -- site 的确定性哈希
+        result BLOB,                   -- 序列化的 LookupResult
+        resolved_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_resolved ON resolved_sites(site_hash);
+    `);
+  }
+
+  // 每处理完 100K 站点，批量写入 SQLite
+  async flushBatch(
+    batch: Map<string, LookupResult>,  // key = siteHash
+    checkpoint: Checkpoint,
+    lastIndex: number
+  ): Promise<void> {
+    const stmt = this.db.prepare(
+      'INSERT OR REPLACE INTO resolved_sites (site_hash, result, resolved_at) VALUES (?, ?, ?)'
+    );
+
+    for (const [siteHash, result] of batch) {
+      stmt.run(siteHash, serializeLookupResult(result), Date.now());
+    }
+    stmt.finalize();
+
+    // 更新 checkpoint
+    const phaseCp = checkpoint.phases.get('scopeResolution')!;
+    phaseCp.subProgress = {
+      currentSubPhase: 'resolveReferenceSites',
+      completedUnits: new Set(), // 不使用 completedUnits，改用 lastProcessedIndex
+      partialUnit: {
+        unitId: 'resolveReferenceSites',
+        processed: lastIndex,
+        total: phaseCp.subProgress?.totalSites ?? 0,
+      },
+      intermediateStateKey: this.dbPath,
+    };
+  }
+
+  // 恢复时已解析的站点
+  async loadResolvedSites(): Promise<Map<string, LookupResult>> {
+    const rows = await this.db.all('SELECT site_hash, result FROM resolved_sites');
+    const result = new Map<string, LookupResult>();
+    for (const row of rows) {
+      result.set(row.site_hash, deserializeLookupResult(row.result));
+    }
+    return result;
+  }
+
+  // 获取剩余待解析站点
+  getRemainingSites(
+    allSites: ReferenceSite[],
+    resolvedMap: Map<string, LookupResult>
+  ): ReferenceSite[] {
+    return allSites.filter(site => !resolvedMap.has(computeSiteHash(site)));
+  }
+}
+
+// 在 resolveReferenceSitesAsync 中使用
+export async function resolveReferenceSitesWithCheckpoint(
+  sites: ReferenceSite[],
+  scopes: ScopeIndexes,
+  mroCache: MroCache,
+  checkpoint: Checkpoint,
+  onProgress: (p: Progress) => void
+): Promise<Map<ReferenceSite, LookupResult>> {
+  const cpManager = new ResolveCheckpointManager('.gitnexus/tmp');
+
+  // 恢复已解析的站点
+  const resolvedMap = await cpManager.loadResolvedSites();
+  const remainingSites = cpManager.getRemainingSites(sites, resolvedMap);
+
+  logger.info(`resolveReferenceSites 恢复: ${resolvedMap.size} 站点已完成, ${remainingSites.length} 站点待解析`);
+
+  const BATCH_SIZE = 10_000;
+  const FLUSH_EVERY = 100_000; // 每 100K 站点写入 SQLite
+  let batch = new Map<string, LookupResult>();
+  let sinceLastFlush = 0;
+
+  for (let i = 0; i < remainingSites.length; i++) {
+    const site = remainingSites[i];
+    const siteHash = computeSiteHash(site);
+    const result = lookupCore(site, scopes, mroCache);
+
+    batch.set(siteHash, result);
+    sinceLastFlush++;
+
+    // 每 10K 站点让步
+    if (i % BATCH_SIZE === 0) {
+      await yieldControl();
+      onProgress({
+        phase: 'scopeResolution:resolve',
+        percent: 20 + ((resolvedMap.size + i) / sites.length) * 50,
+      });
+    }
+
+    // 每 100K 站点刷入 SQLite checkpoint
+    if (sinceLastFlush >= FLUSH_EVERY) {
+      const globalIndex = resolvedMap.size + i;
+      await cpManager.flushBatch(batch, checkpoint, globalIndex);
+      sinceLastFlush = 0;
+      batch = new Map(); // 释放内存
+    }
+  }
+
+  // 最后一批
+  if (batch.size > 0) {
+    await cpManager.flushBatch(batch, checkpoint, resolvedMap.size + remainingSites.length);
+  }
+
+  // 合并已恢复 + 新解析的结果
+  for (const [siteHash, result] of await cpManager.loadResolvedSites()) {
+    resolvedMap.set(siteHash, result);
+  }
+
+  return resolvedMap;
+}
+```
+
+#### 崩溃恢复示例
+
+```
+scopeResolution 执行中:
+  extract ✓ → checkpoint saved
+  finalize ✓ → checkpoint saved
+  mro ✓ → checkpoint saved
+  resolve: 站点 0~99999 ✓ → SQLite flush
+          站点 100000~199999 ✓ → SQLite flush
+          站点 200000~299999 ✓ → SQLite flush
+          站点 300000~342109 处理中 → OOM 崩溃
+
+恢复时:
+  extract → checkpoint 显示已完成，跳过（0 秒）
+  finalize → checkpoint 显示已完成，跳过（0 秒）
+  mro → checkpoint 显示已完成，跳过（0 秒）
+  resolve → SQLite 中已恢复 300,000 站点结果
+         → 剩余 200,000 站点继续解析（~9 分钟）
+  emit 阶段正常执行
+
+总恢复时间: ~15 分钟（而非 79+ 分钟）
+```
+
+### 4. communities 阶段：图快照级 Checkpoint
+
+Leiden 算法是全局迭代算法，无法在中途保存"部分社区结果"（因为每次迭代会重新分配社区）。但可以在调用 Leiden 之前保存**图的序列化快照**，如果 Worker 超时终止，下次可以重新加载图并重新启动 Leiden。
+
+```typescript
+interface CommunitiesCheckpointState {
+  graphSerializedPath: string;    // 图的序列化文件路径
+  leidenAttempts: number;         // 已尝试次数（用于调整超时）
+  lastTimeoutMs: number;          // 上次使用的超时
+}
+
+// 如果 Leiden 超时，下次尝试时增加超时（指数退避）
+const nextTimeout = Math.min(state.lastTimeoutMs * 2, 10 * 60 * 1000); // 最大 10 分钟
+```
+
+### 细粒度 Checkpoint 的存储开销
+
+| 阶段 | Checkpoint 粒度 | 存储大小 | 保存频率 |
+|------|----------------|---------|---------|
+| crossFile | 批次（500 文件） | ~2 KB（批次 ID 列表） | 每批次完成 |
+| parse | 文件 | ~2 KB（文件 ID 列表） | 每 100 文件 |
+| scopeResolution:extract | 阶段 | ~MB（parsedFiles 快照） | 一次 |
+| scopeResolution:finalize | 阶段 | ~MB（scopeIndexes 快照） | 一次 |
+| scopeResolution:mro | 阶段 | ~MB（mroCache 快照） | 一次 |
+| scopeResolution:resolve | 100K 站点 | ~50 MB（SQLite） | 每 100K 站点 |
+| scopeResolution:emit | 子阶段 | ~KB（进度标记） | 每个 emit 子阶段 |
+
+### 细粒度 Checkpoint 的收益对比
+
+| 场景 | 阶段级 Checkpoint | 细粒度 Checkpoint |
+|------|------------------|------------------|
+| crossFile 批次 20/42 OOM | 重跑全部 42 批次（~30 分钟） | 重跑 22 批次（~16 分钟） |
+| scopeResolution resolve 60% OOM | 重跑整个阶段（~79 分钟） | 重跑剩余 40% 站点（~32 分钟） |
+| parse 文件 15000/21000 崩溃 | 重跑 21000 文件 | 重跑 6000 文件 |
+
 ## 方案二：结构化可观测性体系
 
 ### 1. 阶段级 Metrics 收集器
@@ -682,19 +1114,21 @@ if (batch.size > 0) await emitEdgeBatch(batch);
 ## 实施顺序
 
 1. **阶段 1（1 天）**：实现 `CheckpointStore` + `PhaseOutputSerializer` 框架
-2. **阶段 2（1 天）**：改造 `runPipelineFromRepo` 为 checkpoint-aware，先支持 scan/structure/parse 阶段
-3. **阶段 3（2 天）**：改造 crossFile 阶段为流式输出（FileEdgeSink）+ checkpoint
-4. **阶段 4（2 天）**：改造 scopeResolution 阶段为流式发射 + checkpoint
-5. **阶段 5（1 天）**：实现 `PhaseMetricsCollector` + `PhaseHealthMonitor`
-6. **阶段 6（1 天）**：实现 `PipelineTracer` + `index-report.json` 生成
-7. **阶段 7（持续）**：基于历史 metrics 数据建立性能基线，识别回归
+2. **阶段 2（1 天）**：改造 `runPipelineFromRepo` 为 checkpoint-aware，先支持 scan/structure 阶段级 checkpoint
+3. **阶段 3（2 天）**：改造 crossFile 阶段为**批次级 checkpoint**（FileEdgeSink + 每批次保存进度）
+4. **阶段 4（2 天）**：改造 parse 阶段为**文件级 checkpoint**
+5. **阶段 5（3 天）**：改造 scopeResolution 阶段为**子阶段级 + 引用站点级 checkpoint**（resolve 每 100K 站点 SQLite 持久化）
+6. **阶段 6（1 天）**：实现 `PhaseMetricsCollector` + `PhaseHealthMonitor`
+7. **阶段 7（1 天）**：实现 `PipelineTracer` + `index-report.json` 生成
+8. **阶段 8（持续）**：基于历史 metrics 数据建立性能基线，识别回归
 
 ## 预期收益
 
-| 指标 | 当前 | 优化后 |
-|------|------|--------|
-| 崩溃后恢复时间 | 100% 重跑（40+ 分钟） | **仅重跑失败阶段（< 15 分钟）** |
-| 内存峰值模式 | 全内存累积 | **流式增量，峰值恒定** |
-| 可观测性 | 文本日志 | **Metrics + Trace + Health Check** |
-| 卡死检测 | 手动 top | **自动心跳超时检测** |
-| 性能趋势 | 无历史数据 | **index-report.json 历史对比** |
+| 指标 | 当前 | 阶段级 checkpoint | 细粒度 checkpoint |
+|------|------|------------------|------------------|
+| 崩溃后恢复时间 | 100% 重跑（40+ 分钟） | 仅重跑失败阶段（< 15 分钟） | **仅重跑失败批次/站点（< 5 分钟）** |
+| crossFile OOM 恢复 | 重跑 30 分钟 | 重跑 30 分钟 | **重跑剩余批次（~16 分钟）** |
+| scopeResolution OOM 恢复 | 重跑 79 分钟 | 重跑 79 分钟 | **重跑剩余站点（~32 分钟）** |
+| 内存峰值模式 | 全内存累积 | 全内存累积 | **流式增量，峰值恒定** |
+| 可观测性 | 文本日志 | 文本日志 | **Metrics + Trace + Health Check** |
+| 卡死检测 | 手动 top | 手动 top | **自动心跳超时检测** |
