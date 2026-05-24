@@ -1,32 +1,32 @@
-# Design: Progress Reporting for Synchronous Phases
+# 设计：同步阶段的进度报告
 
-## Problem
+## 问题
 
-Multiple pipeline phases (`scopeResolution`, `communities`, potentially `crossFile`) execute long-running synchronous computations that block the JavaScript event loop. This causes two UX problems:
+多个流水线阶段（`scopeResolution`、`communities`、`crossFile`）执行长时间运行的同步计算，阻塞 JavaScript 事件循环。这导致两个用户体验问题：
 
-1. **No progress updates**: The progress bar freezes at the last reported percentage for tens of minutes
-2. **No log output**: Production mode produces no logs during synchronous execution, making it impossible to distinguish between slow progress and a hang
+1. **没有进度更新**：进度条在最后一个报告的百分比处冻结数十分钟
+2. **没有日志输出**：生产模式在同步执行期间不产生日志，无法区分缓慢进度和挂起
 
-### Observed Behavior
+### 观察到的行为
 
-During Percona indexing:
-- `scopeResolution` file extraction produced logs for 39 minutes
-- After that, **79 minutes of absolute silence** — no progress bar updates, no logs, no heartbeat
-- The only observable signal was 100% CPU usage in `top`
+在 Percona 索引期间：
+- `scopeResolution` 文件提取在 39 分钟内产生日志
+- 之后，**79 分钟的绝对静默** —— 没有进度条更新，没有日志，没有心跳
+- 唯一可观察到的信号是 `top` 中的 100% CPU 使用率
 
-## Root Cause
+## 根本原因
 
-JavaScript's single-threaded event loop means synchronous code cannot:
-- Process `setTimeout`/`setInterval` callbacks for progress updates
-- Write to stdout/stderr for logging
-- Handle incoming signals or messages
+JavaScript 的单线程事件循环意味着同步代码无法：
+- 处理 `setTimeout`/`setInterval` 回调以进行进度更新
+- 写入 stdout/stderr 以进行日志记录
+- 处理传入的信号或消息
 
-The `scopeResolution` phase executes entirely synchronously:
+`scopeResolution` 阶段完全同步执行：
 
 ```typescript
-// In scope-resolution/pipeline/run.js
+// 在 scope-resolution/pipeline/run.js 中
 export function runScopeResolution(input, provider) {
-    // All of these are synchronous:
+    // 所有这些都是同步的：
     const parsedFiles = files.map(f => extractParsedFile(...));
     const finalized = finalizeScopeModel(parsedFiles, ...);
     const mroByClassDefId = provider.buildMro(...);
@@ -40,11 +40,11 @@ export function runScopeResolution(input, provider) {
 }
 ```
 
-## Proposed Solutions
+## 建议的解决方案
 
-### Option A: Periodic setImmediate Yielding (Recommended)
+### 方案 A：定期 setImmediate 让步（推荐）
 
-Refactor synchronous loops to yield control periodically using `setImmediate`:
+重构同步循环以定期使用 `setImmediate` 让出控制：
 
 ```typescript
 async function runScopeResolutionAsync(input, provider, onProgress) {
@@ -61,7 +61,7 @@ async function runScopeResolutionAsync(input, provider, onProgress) {
     await yieldControl();
     onProgress({ phase: 'scopeResolution:finalize', percent: 15 });
     
-    // resolveReferenceSites with yielding
+    // 带让步的 resolveReferenceSites
     const referenceSites = finalized.referenceSites;
     const resolved = new Map();
     for (let i = 0; i < referenceSites.length; i++) {
@@ -76,7 +76,7 @@ async function runScopeResolutionAsync(input, provider, onProgress) {
         }
     }
     
-    // ... emit phases with similar yielding ...
+    // ... 发射阶段带类似让步 ...
 }
 
 function yieldControl(): Promise<void> {
@@ -84,23 +84,23 @@ function yieldControl(): Promise<void> {
 }
 ```
 
-**Pros**:
-- Minimal architectural changes
-- Immediate progress visibility
-- Allows logging and signal handling
-- Can be applied incrementally to each sub-phase
+**优点**：
+- 最小的架构更改
+- 立即的进度可见性
+- 允许日志记录和信号处理
+- 可以增量应用于每个子阶段
 
-**Cons**:
-- Slight overhead from yielding (typically <1%)
-- Requires converting synchronous functions to async
-- Need to ensure no code depends on synchronous execution
+**缺点**：
+- 让步的轻微开销（通常 <1%）
+- 需要将同步函数转换为异步
+- 需要确保没有代码依赖于同步执行
 
-### Option B: Worker Thread Progress Messages
+### 方案 B：工作线程进度消息
 
-Move synchronous computation to a Worker thread that posts progress messages:
+将同步计算移动到发布进度消息的工作线程：
 
 ```typescript
-// main thread
+// 主线程
 const worker = new Worker('./scope-resolution-worker.js');
 worker.postMessage({ files, provider, repoPath });
 
@@ -112,7 +112,7 @@ worker.on('message', (msg) => {
     }
 });
 
-// worker thread
+// 工作线程
 parentPort.on('message', async (input) => {
     const result = await runScopeResolution(input, (progress) => {
         parentPort.postMessage({ type: 'progress', ...progress });
@@ -121,19 +121,19 @@ parentPort.on('message', async (input) => {
 });
 ```
 
-**Pros**:
-- True parallelism — doesn't block main thread at all
-- Progress messages are natural in worker architecture
-- Main thread remains fully responsive
+**优点**：
+- 真正的并行 —— 根本不会阻塞主线程
+- 进度消息在工作线程架构中是自然的
+- 主线程保持完全响应
 
-**Cons**:
-- Requires serializing graph data to worker
-- Complex error handling across thread boundary
-- More engineering effort than Option A
+**缺点**：
+- 需要序列化图数据到工作线程
+- 跨线程边界的复杂错误处理
+- 比方案 A 更多的工程工作
 
-### Option C: Streaming Logger in Synchronous Code
+### 方案 C：同步代码中的流式日志记录器
 
-Use a synchronous logger that bypasses the event loop:
+使用绕过事件循环的同步日志记录器：
 
 ```typescript
 import fs from 'fs';
@@ -156,19 +156,19 @@ class SyncLogger {
 }
 ```
 
-**Pros**:
-- Works within synchronous code without yielding
-- Minimal changes to algorithm code
-- Provides observability immediately
+**优点**：
+- 在同步代码中工作而不需要让步
+- 对算法代码的更改最小
+- 立即提供可观测性
 
-**Cons**:
-- Does not solve progress bar freezing
-- Synchronous I/O may slow down computation
-- Only solves logging, not general event loop blocking
+**缺点**：
+- 不能解决进度条冻结
+- 同步 I/O 可能会减慢计算速度
+- 只解决日志记录，不解决一般事件循环阻塞
 
-### Option D: Sub-Phase Decomposition
+### 方案 D：子阶段分解
 
-Break `scopeResolution` into multiple pipeline phases, each with its own progress reporting:
+将 `scopeResolution` 分解为多个流水线阶段，每个阶段都有自己的进度报告：
 
 ```typescript
 const scopeResolutionPhases = [
@@ -179,27 +179,27 @@ const scopeResolutionPhases = [
 ];
 ```
 
-**Pros**:
-- Each sub-phase gets its own progress bar segment
-- Natural checkpointing between sub-phases
-- Can skip individual sub-phases if needed
+**优点**：
+- 每个子阶段都有自己的进度条段
+- 子阶段之间的自然检查点
+- 如果需要，可以跳过单独的子阶段
 
-**Cons**:
-- Major pipeline restructuring
-- Need to manage intermediate state between sub-phases
-- May increase total runtime due to overhead
+**缺点**：
+- 主要的流水线重组
+- 需要管理子阶段之间的中间状态
+- 可能由于开销而增加总运行时间
 
-## Recommendation
+## 推荐方案
 
-**Immediate**: Implement **Option C (Streaming Logger)** for all synchronous phases. This is a 2-hour fix that provides immediate observability.
+**即时**：为所有同步阶段实现**方案 C（流式日志记录器）**。这是一个 2 小时的修复，提供即时可观测性。
 
-**Short-term**: Implement **Option A (setImmediate Yielding)** for the `scopeResolution` phase. Convert `runScopeResolution` to async with yield points every 10K reference sites.
+**短期**：为 `scopeResolution` 阶段实现**方案 A（setImmediate 让步）**。将 `runScopeResolution` 转换为异步，每 10K 引用站点设置让步点。
 
-**Medium-term**: Evaluate **Option B (Worker Threads)** for the most CPU-intensive phases (`scopeResolution`, `communities`).
+**中期**：为 CPU 最密集的阶段（`scopeResolution`、`communities`）评估**方案 B（工作线程）**。
 
-## Implementation: Sync Logger
+## 实现：同步日志记录器
 
-Add a sync logger utility:
+添加同步日志记录器实用程序：
 
 ```typescript
 // core/ingestion/utils/sync-logger.ts
@@ -231,33 +231,33 @@ export function closeSyncLogger(): void {
 }
 ```
 
-Use it in `runScopeResolution`:
+在 `runScopeResolution` 中使用它：
 
 ```typescript
 export function runScopeResolution(input, provider) {
-    syncLog('scopeResolution', 'Starting file extraction');
-    // ... extract files ...
-    syncLog('scopeResolution', `Extracted ${parsedFiles.length} files`);
+    syncLog('scopeResolution', '开始文件提取');
+    // ... 提取文件 ...
+    syncLog('scopeResolution', `提取了 ${parsedFiles.length} 文件`);
     
-    syncLog('scopeResolution', 'Starting finalizeScopeModel');
+    syncLog('scopeResolution', '开始 finalizeScopeModel');
     const finalized = finalizeScopeModel(parsedFiles, ...);
-    syncLog('scopeResolution', 'finalizeScopeModel complete');
+    syncLog('scopeResolution', 'finalizeScopeModel 完成');
     
-    syncLog('scopeResolution', `Starting resolveReferenceSites (${finalized.referenceSites.length} sites)`);
+    syncLog('scopeResolution', `开始 resolveReferenceSites (${finalized.referenceSites.length} 站点)`);
     const { referenceIndex } = resolveReferenceSites(...);
-    syncLog('scopeResolution', `resolveReferenceSites complete (${referenceIndex.bySourceScope.size} sources)`);
+    syncLog('scopeResolution', `resolveReferenceSites 完成 (${referenceIndex.bySourceScope.size} 源)`);
     
-    // ... etc ...
+    // ... 等等 ...
 }
 ```
 
-## Implementation: Async Yielding
+## 实现：异步让步
 
-Convert `runScopeResolution` to async:
+将 `runScopeResolution` 转换为异步：
 
 ```typescript
 export async function runScopeResolution(input, provider) {
-    // File extraction
+    // 文件提取
     const parsedFiles = [];
     for (let i = 0; i < input.files.length; i++) {
         parsedFiles.push(extractParsedFile(input.files[i], ...));
@@ -270,13 +270,13 @@ export async function runScopeResolution(input, provider) {
     const finalized = finalizeScopeModel(parsedFiles, ...);
     await new Promise(r => setImmediate(r));
     
-    // Reference resolution with yielding
+    // 带让步的引用解析
     const sites = finalized.referenceSites;
     const BATCH_SIZE = 10_000;
     for (let i = 0; i < sites.length; i += BATCH_SIZE) {
         const batch = sites.slice(i, i + BATCH_SIZE);
         for (const site of batch) {
-            // ... resolve site ...
+            // ... 解析站点 ...
         }
         await new Promise(r => setImmediate(r));
         if (input.onProgress) {
@@ -287,6 +287,6 @@ export async function runScopeResolution(input, provider) {
         }
     }
     
-    // ... emit phases with similar pattern ...
+    // ... 发射阶段带类似模式 ...
 }
 ```

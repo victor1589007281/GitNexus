@@ -1,84 +1,84 @@
-# Design: scopeResolution Phase Performance Optimization
+# 设计：scopeResolution 阶段性能优化
 
-## Problem
+## 问题
 
-The `scopeResolution` phase for C/C++ repositories with ~21K files exhibits pathological performance characteristics:
+对于具有 ~21K 文件的 C/C++ 仓库，`scopeResolution` 阶段表现出病态的性能特征：
 
-- **79 minutes of pure CPU computation** with zero log output
-- **No progress visibility** — production mode logs nothing until completion
-- **Synchronous monolithic execution** — all sub-phases run in a single event loop block
-- Memory stable at ~26 GB (with 48 GB heap), so this is CPU-bound, not memory-bound
+- **79 分钟的纯 CPU 计算**，零日志输出
+- **没有进度可见性** —— 生产模式在完成后才记录日志
+- **同步的单片执行** —— 所有子阶段在单个事件循环块中运行
+- 内存稳定在 ~26 GB（使用 48 GB 堆），因此这是 CPU 受限，而不是内存受限
 
-The phase was killed after 118 minutes total because it appeared to be hung.
+该阶段在总共 118 分钟后被终止，因为它似乎已挂起。
 
-## Root Cause Analysis
+## 根本原因分析
 
-`runScopeResolution()` in `scope-resolution/pipeline/run.js` executes the following synchronous steps:
+`scope-resolution/pipeline/run.js` 中的 `runScopeResolution()` 执行以下同步步骤：
 
-1. `extractParsedFile()` — file extraction (parallelizable, produces warnings)
-2. `finalizeScopeModel()` — builds workspace-wide indexes
-3. `preEmitInheritanceEdges()` — iterates over all reference sites
-4. `buildMro()` + `buildExtendsOnlyMro()` — method resolution order
-5. `propagateImportedReturnTypes()` — SCC-ordered cross-file type propagation
-6. `resolveReferenceSites()` — **the bottleneck**: millions of 7-step lookups
-7. `emitReceiverBoundCalls()` — edge emission for receiver-bound calls
-8. `emitFreeCallFallback()` — edge emission for free calls
-9. `emitReferencesViaLookup()` — edge emission for references
-10. `emitImportEdges()` — edge emission for imports
+1. `extractParsedFile()` —— 文件提取（可并行化，产生警告）
+2. `finalizeScopeModel()` —— 构建工作区范围的索引
+3. `preEmitInheritanceEdges()` —— 遍历所有引用站点
+4. `buildMro()` + `buildExtendsOnlyMro()` —— 方法解析顺序
+5. `propagateImportedReturnTypes()` —— SCC 有序的跨文件类型传播
+6. `resolveReferenceSites()` —— **瓶颈**：数百万次 7 步查找
+7. `emitReceiverBoundCalls()` —— 接收方绑定调用的边沿发射
+8. `emitFreeCallFallback()` —— 自由调用的边沿发射
+9. `emitReferencesViaLookup()` —— 引用的边沿发射
+10. `emitImportEdges()` —— 导入的边沿发射
 
-Steps 6-9 are the most expensive. `resolveReferenceSites()` iterates over `scopes.referenceSites` (potentially millions of sites) and for each performs `lookupCore()` which does:
-- Lexical scope-chain walk (O(depth) per lookup)
-- Type-binding / MRO walk
-- Evidence composition and ranking
+步骤 6-9 最昂贵。`resolveReferenceSites()` 遍历 `scopes.referenceSites`（可能数百万个站点），并对每个执行 `lookupCore()`，其中包括：
+- 词法作用域链遍历（每次查找 O(深度)）
+- 类型绑定 / MRO 遍历
+- 证据组合和排序
 
-With 21K C++ files producing ~5M reference sites at ~0.5ms per lookup, this alone is ~40+ minutes. The subsequent emit phases iterate over all resolved references again.
+使用产生 ~5M 引用站点的 21K C++ 文件，每次查找约 0.5ms，仅此一项就是 ~40+ 分钟。随后的发射阶段再次遍历所有已解析的引用。
 
-## Proposed Solutions
+## 建议的解决方案
 
-### Option A: Per-File Streaming Scope Resolution (Recommended)
+### 方案 A：按文件流式作用域解析（推荐）
 
-Instead of processing all files in a single monolithic pass, stream files through the pipeline in batches:
+不是在单个单片遍历中处理所有文件，而是以批次形式将文件流式传输到流水线：
 
 ```typescript
-// In scope-resolution/pipeline/phase.ts
+// 在 scope-resolution/pipeline/phase.ts 中
 const BATCH_SIZE = 500;
 const fileBatches = chunk(files, BATCH_SIZE);
 
 for (const batch of fileBatches) {
-  // Step 1: Extract batch
+  // 步骤 1：提取批次
   const parsedFiles = batch.map(f => extractParsedFile(...));
   
-  // Step 2: Finalize batch scope model
+  // 步骤 2：完成批次作用域模型
   const batchIndexes = finalizeScopeModel(parsedFiles, ...);
   
-  // Step 3: Resolve references for batch
+  // 步骤 3：解析批次引用
   const batchRefs = resolveReferenceSites(batchIndexes, ...);
   
-  // Step 4: Emit edges immediately
+  // 步骤 4：立即发射边沿
   emitReferencesViaLookup(graph, batchIndexes, batchRefs, ...);
   emitImportEdges(graph, batchIndexes, ...);
   
-  // Step 5: Clear batch data to free memory
+  // 步骤 5：清除批次数据以释放内存
   parsedFiles.length = 0;
   batchIndexes.bindings.clear();
   
   onProgress({
     phase: 'scopeResolution',
     percent: Math.round((processedFiles / totalFiles) * 100),
-    message: `Scope resolution: ${processedFiles}/${totalFiles} files`,
+    message: `作用域解析: ${processedFiles}/${totalFiles} 文件`,
   });
 }
 ```
 
-**Challenges**:
-- Cross-file references (imports, type bindings) require two-pass processing:
-  - Pass 1: Build symbol indexes for all files (can be batched)
-  - Pass 2: Resolve cross-file references using the complete index
+**挑战**：
+- 跨文件引用（导入、类型绑定）需要两遍处理：
+  - 第 1 遍：为所有文件构建符号索引（可以分批）
+  - 第 2 遍：使用完整索引解析跨文件引用
 
-**Two-pass implementation**:
+**两遍实现**：
 
 ```typescript
-// Pass 1: Build indexes (batched, streaming)
+// 第 1 遍：构建索引（分批，流式）
 const globalIndex = new StreamingSymbolIndex();
 for (const batch of fileBatches) {
   const parsed = extractParsedFile(batch);
@@ -86,7 +86,7 @@ for (const batch of fileBatches) {
   await globalIndex.merge(indexes);
 }
 
-// Pass 2: Resolve references (batched, streaming)
+// 第 2 遍：解析引用（分批，流式）
 for (const batch of fileBatches) {
   const parsed = extractParsedFile(batch);
   const indexes = finalizeScopeModel(parsed);
@@ -95,21 +95,21 @@ for (const batch of fileBatches) {
 }
 ```
 
-**Pros**:
-- Memory bounded by batch size
-- Natural progress reporting
-- Can resume from checkpoint if interrupted
+**优点**：
+- 内存受批次大小限制
+- 自然的进度报告
+- 如果中断，可以从检查点恢复
 
-**Cons**:
-- Requires two passes over all files (extract+finalize twice, or cache parsed files)
-- More complex orchestration
+**缺点**：
+- 需要两遍处理所有文件（提取+完成两次，或缓存解析的文件）
+- 更复杂的编排
 
-### Option B: Async Yield Points in Synchronous Phases
+### 方案 B：同步阶段中的异步让步点
 
-Add `await` yield points within the synchronous loops to allow the event loop to process progress callbacks:
+在同步循环中添加 `await` 让步点，以允许事件循环处理进度回调：
 
 ```typescript
-// In resolve-references.ts
+// 在 resolve-references.ts 中
 export async function resolveReferenceSitesAsync(input) {
   const { scopes } = input;
   const BATCH_SIZE = 10_000;
@@ -118,10 +118,10 @@ export async function resolveReferenceSitesAsync(input) {
     const batch = scopes.referenceSites.slice(i, i + BATCH_SIZE);
     for (const site of batch) {
       const resolutions = lookupForSite(site, ...);
-      // ... process resolutions
+      // ... 处理解析 ...
     }
     
-    // Yield to event loop every batch
+    // 每批向事件循环让步
     await new Promise(resolve => setImmediate(resolve));
     
     if (onProgress) {
@@ -134,22 +134,22 @@ export async function resolveReferenceSitesAsync(input) {
 }
 ```
 
-**Pros**:
-- Minimal algorithm changes
-- Immediate progress visibility
-- Prevents event loop blocking
+**优点**：
+- 算法更改最小
+- 立即的进度可见性
+- 防止事件循环阻塞
 
-**Cons**:
-- Does not reduce memory usage
-- Does not reduce total CPU time
-- May slow down execution slightly due to yield overhead
+**缺点**：
+- 不减少内存使用
+- 不减少总 CPU 时间
+- 可能由于让步开销而稍微降低执行速度
 
-### Option C: Worker Pool for Reference Resolution
+### 方案 C：引用解析的工作线程池
 
-Move `resolveReferenceSites()` and emit phases to worker threads, partitioning reference sites by source file:
+将 `resolveReferenceSites()` 和发射阶段移动到工作线程，按源文件分区引用站点：
 
 ```typescript
-// Main thread
+// 主线程
 const workerPool = new WorkerPool(os.cpus().length - 1);
 const fileGroups = partitionByFile(scopes.referenceSites);
 
@@ -162,71 +162,71 @@ const results = await Promise.all(
   )
 );
 
-// Merge results back to main thread
+// 将结果合并回主线程
 for (const result of results) {
   emitReferencesViaLookup(graph, scopes, result.referenceIndex, nodeLookup);
 }
 ```
 
-**Pros**:
-- Parallelizes CPU-bound work
-- Scales with CPU cores
-- Main thread remains responsive
+**优点**：
+- 并行化 CPU 密集型工作
+- 随 CPU 核心扩展
+- 主线程保持响应
 
-**Cons**:
-- Requires serializing/deserializing large registry data to workers
-- Complex error handling
-- May exceed memory if each worker loads full registries
+**缺点**：
+- 需要向工作线程序列化/反序列化大型注册表数据
+- 复杂的错误处理
+- 如果每个工作线程都加载完整的注册表，可能会超出内存
 
-### Option D: Lookup Memoization and Index Optimization
+### 方案 D：查找记忆化和索引优化
 
-Optimize `lookupCore()` performance:
+优化 `lookupCore()` 性能：
 
-1. **Memoize scope-chain lookups**: Cache `scopeChain.get(name)` results in a trie or hash map
-2. **Pre-compute MRO ancestry sets**: Instead of walking MRO per lookup, pre-compute `ancestors(defId)` as a `Set`
-3. **Batch rank candidates**: Use a faster sorting algorithm or early termination for ranking
+1. **记忆化作用域链查找**：在 trie 或哈希映射中缓存 `scopeChain.get(name)` 结果
+2. **预计算 MRO 祖先集**：不是每次查找都遍历 MRO，而是将 `ancestors(defId)` 预计算为 `Set`
+3. **批量排序候选**：使用更快的排序算法或提前终止排序
 
 ```typescript
-// Pre-computed MRO cache
+// 预计算的 MRO 缓存
 const mroCache = new Map<DefId, Set<DefId>>();
 for (const [defId, ancestors] of mroByDefId) {
   mroCache.set(defId, new Set(ancestors));
 }
 
-// In lookupCore, use Set.has() instead of array iteration
+// 在 lookupCore 中，使用 Set.has() 而不是数组迭代
 function isInMRO(defId: DefId, target: DefId): boolean {
   return mroCache.get(defId)?.has(target) ?? false;
 }
 ```
 
-**Pros**:
-- Pure algorithmic improvement
-- No architectural changes
-- Benefits all repository sizes
+**优点**：
+- 纯粹的算法改进
+- 没有架构更改
+- 使所有仓库规模受益
 
-**Cons**:
-- Requires profiling to identify actual hot paths
-- May increase memory for caches
+**缺点**：
+- 需要分析以识别实际的热点路径
+- 可能会增加缓存的内存
 
-## Recommendation
+## 推荐方案
 
-Implement **Option B (Async Yield Points)** as an immediate fix for observability, followed by **Option A (Per-File Streaming)** as the medium-term solution.
+首先将**方案 B（异步让步点）**作为可观测性的即时修复，然后**方案 A（按文件流式处理）**作为中期解决方案。
 
-**Immediate (B)**: Convert `runScopeResolution()` to async with `setImmediate` yield points every 10K reference sites. Add granular progress callbacks for each sub-phase.
+**即时（B）**：将 `runScopeResolution()` 转换为异步，每 10K 引用站点设置 `setImmediate` 让步点。为每个子阶段添加细粒度的进度回调。
 
-**Medium-term (A)**: Refactor to two-pass streaming batch processing. First pass builds a global symbol index; second pass resolves references in batches and emits edges immediately.
+**中期（A）**：重构为两遍流式批处理。第一遍构建全局符号索引；第二遍分批解析引用并立即发射边沿。
 
-## Observability Requirements
+## 可观测性要求
 
-Every sub-phase must log its timing and throughput:
+每个子阶段必须记录其时间和吞吐量：
 
 ```
-[scope-resolution] Phase 1/6: extractParsedFile — 21,032 files in 2,847s (7.4 files/s)
-[scope-resolution] Phase 2/6: finalizeScopeModel — 1,245,678 scopes in 184s
-[scope-resolution] Phase 3/6: resolveReferenceSites — 5,432,109 sites in 2,341s (2,320 sites/s)
-[scope-resolution] Phase 4/6: emitReceiverBoundCalls — 890,123 edges in 67s
-[scope-resolution] Phase 5/6: emitFreeCallFallback — 234,567 edges in 23s
-[scope-resolution] Phase 6/6: emitReferencesViaLookup — 3,456,789 edges in 456s
+[scope-resolution] 阶段 1/6: extractParsedFile — 21,032 文件用时 2,847s (7.4 文件/s)
+[scope-resolution] 阶段 2/6: finalizeScopeModel — 1,245,678 作用域用时 184s
+[scope-resolution] 阶段 3/6: resolveReferenceSites — 5,432,109 站点用时 2,341s (2,320 站点/s)
+[scope-resolution] 阶段 4/6: emitReceiverBoundCalls — 890,123 边沿用时 67s
+[scope-resolution] 阶段 5/6: emitFreeCallFallback — 234,567 边沿用时 23s
+[scope-resolution] 阶段 6/6: emitReferencesViaLookup — 3,456,789 边沿用时 456s
 ```
 
-This data will enable data-driven optimization decisions.
+这些数据将实现数据驱动的优化决策。

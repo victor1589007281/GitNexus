@@ -1,12 +1,12 @@
-# Design: Pipeline Configuration Consistency and Resilience
+# 设计：流水线配置一致性与弹性
 
-## Problem
+## 问题
 
-The pipeline supports skipping phases via environment variables (`GITNEXUS_SKIP_GRAPH_PHASES` and `GITNEXUS_SKIP_SCOPE_RESOLUTION`), but this configuration is not consistently applied throughout the pipeline lifecycle:
+流水线支持通过环境变量跳过阶段（`GITNEXUS_SKIP_GRAPH_PHASES` 和 `GITNEXUS_SKIP_SCOPE_RESOLUTION`），但此配置未在整个流水线生命周期中一致应用：
 
-### Bug 1: Phase Skipping vs Result Extraction Mismatch
+### Bug 1：阶段跳过与结果提取不匹配
 
-`buildPhaseList()` checks both `options.skipGraphPhases` and `process.env.GITNEXUS_SKIP_GRAPH_PHASES`:
+`buildPhaseList()` 检查 `options.skipGraphPhases` 和 `process.env.GITNEXUS_SKIP_GRAPH_PHASES`：
 
 ```typescript
 function buildPhaseList(options) {
@@ -21,7 +21,7 @@ function buildPhaseList(options) {
 }
 ```
 
-But `runPipelineFromRepo()` only checks `options.skipGraphPhases` when extracting results:
+但 `runPipelineFromRepo()` 在提取结果时只检查 `options.skipGraphPhases`：
 
 ```typescript
 if (!options?.skipGraphPhases) {
@@ -30,27 +30,27 @@ if (!options?.skipGraphPhases) {
 }
 ```
 
-**Result**: When `GITNEXUS_SKIP_GRAPH_PHASES=1` is set but `options.skipGraphPhases` is undefined, the phases are correctly skipped during execution, but the result extraction crashes with:
+**结果**：当设置了 `GITNEXUS_SKIP_GRAPH_PHASES=1` 但 `options.skipGraphPhases` 未定义时，阶段在执行期间被正确跳过，但结果提取崩溃：
 
 ```
 Error: Phase 'communities' not found in resolved dependencies
 ```
 
-### Bug 2: Missing skipScopeResolution in Result Extraction
+### Bug 2：结果提取中缺少 skipScopeResolution
 
-Similarly, if `scopeResolution` is skipped via `GITNEXUS_SKIP_SCOPE_RESOLUTION=1`, any downstream code that expects `scopeResolution` output will crash.
+同样，如果通过 `GITNEXUS_SKIP_SCOPE_RESOLUTION=1` 跳过 `scopeResolution`，任何期望 `scopeResolution` 输出的下游代码都会崩溃。
 
-## Impact
+## 影响
 
-- Environment-variable-based phase skipping is **broken** for graph phases
-- Users cannot reliably skip phases via environment variables
-- The workaround is to pass `skipGraphPhases: true` in the options object, but CLI users don't have this control
+- 基于环境变量的阶段跳过对于图阶段是**损坏的**
+- 用户无法通过环境变量可靠地跳过阶段
+- 解决方法是在 options 对象中传递 `skipGraphPhases: true`，但 CLI 用户没有此控制权
 
-## Proposed Solutions
+## 建议的解决方案
 
-### Option A: Centralized Phase Configuration (Recommended)
+### 方案 A：集中式阶段配置（推荐）
 
-Create a single source of truth for phase configuration that is used by both `buildPhaseList()` and `runPipelineFromRepo()`:
+为 `buildPhaseList()` 和 `runPipelineFromRepo()` 都使用的阶段配置创建单一事实来源：
 
 ```typescript
 // pipeline-config.ts
@@ -75,7 +75,7 @@ export function resolvePipelineConfig(options?: Partial<PipelineConfig>): Pipeli
 }
 ```
 
-Then update both `buildPhaseList()` and `runPipelineFromRepo()`:
+然后更新 `buildPhaseList()` 和 `runPipelineFromRepo()`：
 
 ```typescript
 function buildPhaseList(options) {
@@ -94,7 +94,7 @@ function buildPhaseList(options) {
 export const runPipelineFromRepo = async (repoPath, onProgress, options) => {
     const config = resolvePipelineConfig(options);
     const phases = buildPhaseList(config);
-    // ... run pipeline ...
+    // ... 运行流水线 ...
     
     if (!config.skipGraphPhases) {
         communityResult = getPhaseOutput(results, 'communities').communityResult;
@@ -103,19 +103,19 @@ export const runPipelineFromRepo = async (repoPath, onProgress, options) => {
 };
 ```
 
-**Pros**:
-- Single source of truth
-- Eliminates entire class of consistency bugs
-- Easy to add new phase skip flags
-- Testable in isolation
+**优点**：
+- 单一事实来源
+- 消除整个类别的一致性错误
+- 易于添加新的阶段跳过标志
+- 可隔离测试
 
-**Cons**:
-- Requires refactoring existing code
-- Need to update all callers
+**缺点**：
+- 需要重构现有代码
+- 需要更新所有调用者
 
-### Option B: Defensive Result Extraction
+### 方案 B：防御性结果提取
 
-Instead of assuming phases exist, make `getPhaseOutput()` return `undefined` for missing phases:
+不是假设阶段存在，而是让 `getPhaseOutput()` 对缺失的阶段返回 `undefined`：
 
 ```typescript
 export function getPhaseOutput(results: PhaseResults, phaseName: string): PhaseOutput | undefined {
@@ -127,52 +127,52 @@ export function getPhaseOutput(results: PhaseResults, phaseName: string): PhaseO
 }
 ```
 
-Then update callers to handle `undefined`:
+然后更新调用者以处理 `undefined`：
 
 ```typescript
 const communitiesOutput = getPhaseOutput(results, 'communities');
 const communityResult = communitiesOutput?.communityResult;
 ```
 
-**Pros**:
-- Defensive programming — works regardless of why a phase is missing
-- Minimal changes to existing code
-- Backward compatible
+**优点**：
+- 防御性编程 —— 无论阶段缺失的原因是什么都有效
+- 对现有代码的更改最小
+- 向后兼容
 
-**Cons**:
-- Silently ignores missing phases (may mask real bugs)
-- Less explicit than Option A
+**缺点**：
+- 静默忽略缺失的阶段（可能掩盖真正的错误）
+- 不如方案 A 明确
 
-## Recommendation
+## 推荐方案
 
-Implement **both Option A and Option B**:
+同时实现**方案 A 和方案 B**：
 
-1. **Option A** provides the correct long-term architecture
-2. **Option B** provides defense-in-depth for any future phase skip scenarios
+1. **方案 A** 提供正确的长期架构
+2. **方案 B** 为任何未来的阶段跳过场景提供纵深防御
 
-## Additional Resilience Improvements
+## 额外的弹性改进
 
-### Phase Timeout Enforcement
+### 阶段超时强制执行
 
-Each phase should have a configurable timeout:
+每个阶段都应具有可配置的超时：
 
 ```typescript
 const PHASE_TIMEOUTS: Record<string, number> = {
-  scan: 5 * 60 * 1000,        // 5 minutes
+  scan: 5 * 60 * 1000,        // 5 分钟
   structure: 5 * 60 * 1000,
-  parse: 30 * 60 * 1000,      // 30 minutes
-  crossFile: 60 * 60 * 1000,  // 1 hour
-  scopeResolution: 60 * 60 * 1000, // 1 hour
-  communities: 10 * 60 * 1000, // 10 minutes
+  parse: 30 * 60 * 1000,      // 30 分钟
+  crossFile: 60 * 60 * 1000,  // 1 小时
+  scopeResolution: 60 * 60 * 1000, // 1 小时
+  communities: 10 * 60 * 1000, // 10 分钟
   processes: 10 * 60 * 1000,
 };
 ```
 
-For synchronous phases, use worker threads (see [03-communities-phase-reliability.md](03-communities-phase-reliability.md)).
+对于同步阶段，使用工作线程（参见 [03-communities-phase-reliability.md](03-communities-phase-reliability.md)）。
 
-### Phase Health Checks
+### 阶段健康检查
 
-Add heartbeat monitoring for long-running phases:
+为长时间运行的阶段添加心跳监控：
 
 ```typescript
 class PhaseHealthMonitor {
@@ -182,7 +182,7 @@ class PhaseHealthMonitor {
   constructor(phaseName: string, timeoutMs: number) {
     this.timeout = setInterval(() => {
       if (Date.now() - this.lastHeartbeat > timeoutMs) {
-        throw new Error(`Phase '${phaseName}' appears stuck — no heartbeat for ${timeoutMs}ms`);
+        throw new Error(`阶段 '${phaseName}' 似乎卡住 —— ${timeoutMs}ms 内没有心跳`);
       }
     }, timeoutMs / 2);
   }
@@ -197,25 +197,25 @@ class PhaseHealthMonitor {
 }
 ```
 
-### Graceful Degradation
+### 优雅降级
 
-If a non-critical phase fails or times out, the pipeline should continue with available data:
+如果非关键阶段失败或超时，流水线应继续处理可用数据：
 
 ```typescript
 async function runPhaseWithFallback(phase, ctx, deps): Promise<PhaseOutput> {
   try {
     return await runPhaseWithTimeout(phase, ctx, deps);
   } catch (err) {
-    logger.error(`Phase '${phase.name}' failed: ${err.message}`);
+    logger.error(`阶段 '${phase.name}' 失败: ${err.message}`);
     if (phase.critical) {
-      throw err; // Re-throw for critical phases
+      throw err; // 重新抛出关键阶段
     }
-    return phase.emptyOutput; // Return empty output for non-critical phases
+    return phase.emptyOutput; // 返回非关键阶段的空输出
   }
 }
 ```
 
-Mark phases as critical/non-critical:
+将阶段标记为关键/非关键：
 
 ```typescript
 const phaseCriticality: Record<string, boolean> = {
