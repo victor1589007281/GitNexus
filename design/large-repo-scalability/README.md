@@ -48,4 +48,6 @@ GitNexus 在索引大型代码库时失败（已在 Percona Server ~21K C++ 文�
 
 4. **[弹性：流水线配置](04-pipeline-resilience.md)** —— 环境变量与代码配置统一，防止阶段跳过不一致导致的崩溃
 
-5. **[可观测性：进度报告](05-progress-reporting.md)** —— 同步阶段定期 setImmediate 让步，输出细粒度进度和子阶段耗时统计
+5. **[可观测性：进度报告](05-progress-reporting.md)** —— 同步阶段定期 setImmediate 让步，输出细粒度进度和子阶段耗时统计，结构化 Metrics + Trace + Health Check
+
+6. **[可观测性与断点续传](06-observability-checkpoint.md)** —— 阶段级 Checkpoint 断点续传（崩溃后仅重跑失败阶段）、全内存累积改为流式增量输出、心跳健康检查、结构化 Trace 与 Metrics

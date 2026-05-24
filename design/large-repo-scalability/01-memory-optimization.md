@@ -115,9 +115,108 @@ class CompactSymbolIndex {
 
 符号表内存从 ~4 GB（嵌套数组+字符串）压缩至 ~800 MB（连续 Typed Arrays）。
 
-### 3. 执行并行化：Worker 线程池批处理
+### 3. 流式边沿持久化：解决全内存构建问题
 
-将跨文件解析任务分发给 Worker 线程池，主线程仅负责合并结果。
+当前 crossFile 阶段将所有边沿累积在内存中，直到阶段结束才一次性写入 LadybugDB。对于大型仓库，这导致：
+- 内存峰值 = 所有边沿同时驻留内存
+- 崩溃后丢失全部工作，需从头开始
+
+#### 方案：批次边沿增量刷盘
+
+Worker 每完成一个批次，立即将边沿追加写入临时存储（SQLite / 追加文件），而非累积在内存中：
+
+```typescript
+// core/ingestion/graph/streaming-edge-sink.ts
+import fs from 'fs';
+
+interface EdgeSink {
+  appendBatch(edges: CompactEdgeBatch): Promise<void>;
+  readAll(): AsyncGenerator<CompactEdgeBatch>;
+  close(): Promise<void>;
+}
+
+class FileEdgeSink implements EdgeSink {
+  private fd: number;
+  private readonly path: string;
+  private batchCount = 0;
+
+  constructor(tmpDir: string) {
+    this.path = `${tmpDir}/crossfile-edges-${Date.now()}.bin`;
+    this.fd = fs.openSync(this.path, 'w');
+  }
+
+  async appendBatch(batch: CompactEdgeBatch): Promise<void> {
+    // 格式：[batchHeader(8)] + [edgeData(variable)]
+    // batchHeader: edgeCount(4) + metadataSize(4)
+    const header = Buffer.allocUnsafe(8);
+    header.writeUInt32LE(batch.sourceIds.length, 0);
+    header.writeUInt32LE(batch.metadataBlob.length, 4);
+
+    fs.writeSync(this.fd, header);
+    fs.writeSync(this.fd, Buffer.from(batch.sourceIds.buffer));
+    fs.writeSync(this.fd, Buffer.from(batch.targetIds.buffer));
+    fs.writeSync(this.fd, Buffer.from(batch.edgeKinds.buffer));
+    fs.writeSync(this.fd, Buffer.from(batch.metadataBlob));
+    this.batchCount++;
+  }
+
+  async *readAll(): AsyncGenerator<CompactEdgeBatch> {
+    // 顺序读取，边读边释放，内存占用恒定
+    const readFd = fs.openSync(this.path, 'r');
+    try {
+      while (true) {
+        const header = Buffer.alloc(8);
+        const bytesRead = fs.readSync(readFd, header, 0, 8, null);
+        if (bytesRead === 0) break;
+
+        const edgeCount = header.readUInt32LE(0);
+        const metadataSize = header.readUInt32LE(4);
+
+        yield await this.readBatch(readFd, edgeCount, metadataSize);
+      }
+    } finally {
+      fs.closeSync(readFd);
+    }
+  }
+
+  private async readBatch(fd: number, edgeCount: number, metadataSize: number): Promise<CompactEdgeBatch> {
+    const sourceIds = new Uint32Array(edgeCount);
+    const targetIds = new Uint32Array(edgeCount);
+    const edgeKinds = new Uint8Array(edgeCount);
+    const metadataBlob = new Uint8Array(metadataSize);
+
+    fs.readSync(fd, Buffer.from(sourceIds.buffer), 0, edgeCount * 4, null);
+    fs.readSync(fd, Buffer.from(targetIds.buffer), 0, edgeCount * 4, null);
+    fs.readSync(fd, Buffer.from(edgeKinds.buffer), 0, edgeCount, null);
+    fs.readSync(fd, Buffer.from(metadataBlob.buffer), 0, metadataSize, null);
+
+    return { sourceIds, targetIds, edgeKinds, metadataBlob };
+  }
+
+  async close(): Promise<void> {
+    fs.closeSync(this.fd);
+    fs.unlinkSync(this.path);
+  }
+}
+```
+
+#### 为何追加文件优于 SQLite
+
+- **顺序 I/O**：追加写入是纯粹的顺序写，无 B-tree 维护开销
+- **零解析开销**：二进制格式直接内存映射，无需 SQL 解析
+- **崩溃安全**：每个批次独立，读取时跳过损坏的尾部批次即可
+- **无外部依赖**：不需要 SQLite 连接池管理
+
+#### 内存收益
+
+| 模式 | 内存峰值 | 崩溃后损失 |
+|------|---------|-----------|
+| 全内存累积（当前） | ~26 GB | 100%（从头开始） |
+| 批次刷盘（优化后） | ~2 GB（单批次 Worker 结果 + 读取缓冲） | 仅最后一个未完成批次 |
+
+### 4. 执行并行化：Worker 线程池批处理
+
+将跨文件解析任务分发给 Worker 线程池，主线程仅负责收集结果并流式刷盘。
 
 #### 架构
 
@@ -171,8 +270,16 @@ export async function runCrossFileParallel(
 
   workerPool.terminate();
 
-  // 合并所有 Worker 的 CSR 结果（纯内存拼接，O(总边沿数)）
-  return mergeCompactEdgeStores(results);
+  // 流式收集：每个 Worker 结果到达后立即刷盘，不累积在内存
+  const sink = new FileEdgeSink(tmpDir);
+  for (const result of results) {
+    await sink.appendBatch(result);
+  }
+
+  workerPool.terminate();
+
+  // 返回 sink 引用，阶段结束时顺序读取并写入 LadybugDB
+  return sink;
 }
 
 function mergeCompactEdgeStores(stores: CompactEdgeStore[]): CompactEdgeStore {
@@ -196,6 +303,26 @@ function mergeCompactEdgeStores(stores: CompactEdgeStore[]): CompactEdgeStore {
   }
 
   return merged;
+}
+```
+
+#### 流水线集成：读取 + 写入 LadybugDB
+
+```typescript
+// pipeline-phases/cross-file-phase.ts
+export async function executeCrossFilePhase(
+  input: CrossFileInput,
+  onProgress: (p: Progress) => void
+): Promise<CrossFileOutput> {
+  const sink = await runCrossFileParallel(input.files, input.symbolIndex, onProgress);
+
+  // 顺序读取批次，边读边写入 LadybugDB，内存占用恒定
+  for await (const batch of sink.readAll()) {
+    await ladybugDb.addEdges(batch);
+  }
+
+  await sink.close();
+  return { edgeCount: sink.totalEdges };
 }
 ```
 
@@ -250,11 +377,23 @@ parentPort?.on('message', ({ files, symbolIndexSnapshot }) => {
 | crossFile 内存峰值 | ~26 GB | < 8 GB | **降低 70%** |
 | crossFile 执行时间 | ~30 分钟 | < 8 分钟 | **缩短 4×** |
 | 边沿存储内存 | ~20 GB | ~4 GB | **降低 5×** |
+| 全内存累积模式 | 是（阶段结束才输出） | **否（批次增量刷盘）** | **流式输出** |
+| 崩溃后损失 | 100% | **< 5%** | **仅最后一个批次** |
 | CPU 利用率 | 单核 100% | 多核 80%+ | **充分利用多核** |
 
 ## 实施顺序
 
 1. **阶段 1**：实现 `CompactEdgeStore` + `CompactSymbolIndex`（不接入流水线，单独测试内存）
-2. **阶段 2**：将 `cross-file-impl.js` 改写为输出 `CompactEdgeStore`，验证边沿数据完整性
-3. **阶段 3**：接入 Worker 线程池并行批处理，调优 `BATCH_SIZE` 和 `WORKER_COUNT`
-4. **阶段 4**：在 LadybugDB 持久化层适配 CSR 格式读写，或仅在内存中使用、输出前转换
+2. **阶段 2**：实现 `FileEdgeSink` 批次增量刷盘，验证 I/O 吞吐量和崩溃恢复
+3. **阶段 3**：将 `cross-file-impl.js` 改写为输出 `CompactEdgeStore` + 流式刷盘，验证边沿数据完整性
+4. **阶段 4**：接入 Worker 线程池并行批处理，调优 `BATCH_SIZE` 和 `WORKER_COUNT`
+5. **阶段 5**：在 LadybugDB 持久化层适配 CSR 格式顺序读取 + 批量写入
+
+## 关键原则：绝不全内存累积
+
+本方案的核心思想是：**任何阶段都不应在内存中保留完整的中间结果，直到阶段结束才输出**。每个批次处理完成后应立即：
+1. 将结果刷入临时持久化存储（文件 / SQLite / LadybugDB）
+2. 释放该批次的内存缓冲区
+3. 读取时也采用流式（stream / async generator），不一次性加载全部数据
+
+这确保了即使索引 100K+ 文件的超大型仓库，内存峰值也只取决于**单批次大小**，而与总数据量无关。

@@ -1,14 +1,15 @@
-# 设计：同步阶段的进度报告
+# 设计：同步阶段的进度报告与可观测性
 
 ## 问题
 
-多个流水线阶段（`scopeResolution`、`communities`、`crossFile`）执行长时间运行的同步计算，阻塞 JavaScript 事件循环。这导致两个严重问题：
+多个流水线阶段（`scopeResolution`、`communities`、`crossFile`）执行长时间运行的同步计算，阻塞 JavaScript 事件循环。这导致三个严重问题：
 
 | 问题 | 实测行为 | 目标行为 |
 |------|---------|---------|
 | 进度条冻结 | 79 分钟停留在同一百分比 | 每 2~5 秒更新一次 |
 | 日志静默 | 零日志输出，无法区分缓慢 vs 挂起 | 每个子阶段开始/结束都记录 |
 | 信号不可处理 | 无法响应 SIGTERM、SIGINT | 可优雅终止 |
+| **缺乏结构化指标** | 只有文本日志，无法聚合分析 | **Metrics + Trace + Health Check** |
 
 ### 根因
 
@@ -16,6 +17,7 @@ JavaScript 单线程事件循环意味着同步代码无法：
 - 处理 `setTimeout`/`setInterval` 回调以更新进度
 - 写入 stdout/stderr 进行日志记录
 - 处理传入的信号或消息
+- 收集和上报结构化性能指标
 
 ## 核心优化原则
 
@@ -24,7 +26,7 @@ JavaScript 单线程事件循环意味着同步代码无法：
 - 只是将同步循环重构为异步循环，插入 `setImmediate` 让步点
 - 让步点的唯一作用是释放事件循环，让进度回调和日志有机会执行
 
-## 方案：定期 setImmediate 让步（最小侵入、零精度损失）
+## 方案一：定期 setImmediate 让步（最小侵入、零精度损失）
 
 ### 设计
 
@@ -247,9 +249,331 @@ export function closeSyncLogger(): void {
 
 让步开销对总执行时间影响 **< 1%**，但带来的可观测性和可控性收益巨大。
 
+## 方案二：结构化可观测性体系（Metrics + Trace + Health Check）
+
+进度报告仅解决"人类可读"问题。对于大型仓库的持续优化，需要**结构化、可聚合、可查询**的可观测性数据。
+
+### 1. 阶段级 Metrics 收集器
+
+```typescript
+// core/ingestion/observability/phase-metrics.ts
+
+export interface PhaseMetrics {
+  phaseName: string;
+  startTime: number;
+  endTime?: number;
+  durationMs?: number;
+  // 吞吐量指标
+  itemsProcessed: number;
+  itemsPerSecond?: number;
+  // 资源指标
+  peakMemoryMB?: number;
+  peakCpuPercent?: number;
+  // 子阶段明细
+  subPhases: SubPhaseMetrics[];
+  // 错误统计
+  errors: Array<{ time: number; message: string; recoverable: boolean }>;
+}
+
+export interface SubPhaseMetrics {
+  name: string;
+  startTime: number;
+  endTime?: number;
+  itemCount?: number;
+  throughput?: number;
+}
+
+class PhaseMetricsCollector {
+  private metrics: PhaseMetrics;
+  private currentSubPhase?: SubPhaseMetrics;
+  private memoryCheckInterval?: NodeJS.Timeout;
+  private peakMemory = 0;
+
+  constructor(phaseName: string) {
+    this.metrics = {
+      phaseName,
+      startTime: Date.now(),
+      itemsProcessed: 0,
+      subPhases: [],
+      errors: [],
+    };
+    this.startMemoryMonitoring();
+  }
+
+  startSubPhase(name: string): void {
+    this.currentSubPhase = { name, startTime: Date.now() };
+  }
+
+  endSubPhase(itemCount?: number): void {
+    if (!this.currentSubPhase) return;
+    this.currentSubPhase.endTime = Date.now();
+    const duration = this.currentSubPhase.endTime - this.currentSubPhase.startTime;
+    this.currentSubPhase.itemCount = itemCount;
+    this.currentSubPhase.throughput = itemCount ? itemCount / (duration / 1000) : undefined;
+    this.metrics.subPhases.push(this.currentSubPhase);
+    this.currentSubPhase = undefined;
+  }
+
+  recordProgress(processed: number, total: number): void {
+    this.metrics.itemsProcessed = processed;
+  }
+
+  recordError(message: string, recoverable: boolean): void {
+    this.metrics.errors.push({ time: Date.now(), message, recoverable });
+  }
+
+  finalize(): PhaseMetrics {
+    this.metrics.endTime = Date.now();
+    this.metrics.durationMs = this.metrics.endTime - this.metrics.startTime;
+    this.metrics.itemsPerSecond = this.metrics.itemsProcessed / (this.metrics.durationMs / 1000);
+    this.metrics.peakMemoryMB = Math.round(this.peakMemory / 1024 / 1024);
+    if (this.memoryCheckInterval) clearInterval(this.memoryCheckInterval);
+    return this.metrics;
+  }
+
+  private startMemoryMonitoring(): void {
+    this.memoryCheckInterval = setInterval(() => {
+      const usage = process.memoryUsage();
+      this.peakMemory = Math.max(this.peakMemory, usage.heapUsed);
+    }, 1000);
+  }
+}
+
+// 使用示例
+export async function runScopeResolutionAsync(input, provider, onProgress) {
+  const metrics = new PhaseMetricsCollector('scopeResolution');
+
+  metrics.startSubPhase('extractParsedFile');
+  const parsedFiles = await extractWithProgress(input.files, ...);
+  metrics.endSubPhase(parsedFiles.length);
+
+  metrics.startSubPhase('finalizeScopeModel');
+  const finalized = finalizeScopeModel(parsedFiles, provider);
+  metrics.endSubPhase(finalized.scopes.size);
+
+  metrics.startSubPhase('resolveReferenceSites');
+  const resolved = await resolveWithProgress(finalized.referenceSites, ...);
+  metrics.endSubPhase(resolved.size);
+
+  const result = metrics.finalize();
+  syncLog('metrics', JSON.stringify(result));
+  return { ...output, metrics: result };
+}
+```
+
+### 2. 心跳与健康检查
+
+长时间运行的阶段需要定期发送心跳，否则外部监控无法区分"正常运行"和"已卡死"。
+
+```typescript
+// core/ingestion/observability/health-monitor.ts
+
+export class PhaseHealthMonitor {
+  private lastHeartbeat = Date.now();
+  private timeout: NodeJS.Timeout;
+  private heartbeatInterval: NodeJS.Timeout;
+  private phaseName: string;
+  private timeoutMs: number;
+
+  constructor(phaseName: string, timeoutMs: number = 60_000) {
+    this.phaseName = phaseName;
+    this.timeoutMs = timeoutMs;
+
+    // 每 5 秒发送一次心跳
+    this.heartbeatInterval = setInterval(() => this.heartbeat(), 5000);
+
+    // 每 10 秒检查一次是否超时
+    this.timeout = setInterval(() => {
+      const elapsed = Date.now() - this.lastHeartbeat;
+      if (elapsed > timeoutMs) {
+        const err = new Error(
+          `阶段 '${phaseName}' 健康检查失败 —— ${elapsed}ms 内无心跳（阈值 ${timeoutMs}ms）`
+        );
+        err.name = 'PhaseHealthTimeout';
+        throw err;
+      }
+    }, timeoutMs / 2);
+  }
+
+  heartbeat(): void {
+    this.lastHeartbeat = Date.now();
+    // 心跳信息写入同步日志，即使事件循环阻塞也能被外部脚本读取
+    syncLog('heartbeat', JSON.stringify({
+      phase: this.phaseName,
+      time: Date.now(),
+      pid: process.pid,
+    }));
+  }
+
+  dispose(): void {
+    clearInterval(this.heartbeatInterval);
+    clearInterval(this.timeout);
+  }
+}
+```
+
+外部监控脚本可通过 `tail -f sync-phase.log` 实时检测心跳：
+
+```bash
+#!/bin/bash
+# health-check.sh —— 外部心跳监控脚本
+LOG_FILE=".gitnexus/sync-phase.log"
+PHASE="scopeResolution"
+TIMEOUT=120000  # 2 分钟
+
+while true; do
+  LAST_HEARTBEAT=$(grep '"phase":"'$PHASE'"' "$LOG_FILE" | tail -1 | jq -r '.time // 0')
+  NOW=$(date +%s%3N)
+  ELAPSED=$((NOW - LAST_HEARTBEAT))
+  if [ "$ELAPSED" -gt "$TIMEOUT" ]; then
+    echo "ALERT: 阶段 $PHASE 已卡死 ${ELAPSED}ms，触发终止"
+    kill -TERM $(pgrep -f gitnexus)
+    exit 1
+  fi
+  sleep 30
+done
+```
+
+### 3. 结构化 Trace（分布式追踪风格）
+
+将每个索引任务视为一个 Trace，每个阶段为一个 Span，支持嵌套子 Span：
+
+```typescript
+// core/ingestion/observability/pipeline-trace.ts
+
+interface TraceSpan {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  name: string;
+  startTime: number;
+  endTime?: number;
+  tags: Record<string, string | number>;
+  logs: Array<{ time: number; message: string }>;
+}
+
+class PipelineTracer {
+  private spans: TraceSpan[] = [];
+  private activeSpans = new Map<string, TraceSpan>();
+
+  startSpan(name: string, parentSpanId?: string): string {
+    const spanId = this.generateId();
+    const span: TraceSpan = {
+      traceId: this.traceId,
+      spanId,
+      parentSpanId,
+      name,
+      startTime: Date.now(),
+      tags: {},
+      logs: [],
+    };
+    this.spans.push(span);
+    this.activeSpans.set(spanId, span);
+    return spanId;
+  }
+
+  endSpan(spanId: string): void {
+    const span = this.activeSpans.get(spanId);
+    if (span) {
+      span.endTime = Date.now();
+      this.activeSpans.delete(spanId);
+    }
+  }
+
+  addTag(spanId: string, key: string, value: string | number): void {
+    const span = this.activeSpans.get(spanId);
+    if (span) span.tags[key] = value;
+  }
+
+  log(spanId: string, message: string): void {
+    this.activeSpans.get(spanId)?.logs.push({ time: Date.now(), message });
+  }
+
+  export(): TraceSpan[] {
+    return this.spans.map(s => ({
+      ...s,
+      durationMs: s.endTime ? s.endTime - s.startTime : undefined,
+    }));
+  }
+
+  private generateId(): string {
+    return Math.random().toString(36).substring(2, 15);
+  }
+}
+
+// 使用示例：全流水线追踪
+const tracer = new PipelineTracer('index-' + repoName);
+
+const pipelineSpan = tracer.startSpan('pipeline');
+const scanSpan = tracer.startSpan('scan', pipelineSpan);
+// ... 执行 scan ...
+tracer.endSpan(scanSpan);
+
+const crossFileSpan = tracer.startSpan('crossFile', pipelineSpan);
+tracer.log(crossFileSpan, '开始 Worker 池初始化');
+// ... 执行 crossFile ...
+tracer.addTag(crossFileSpan, 'edgeCount', edgeCount);
+tracer.endSpan(crossFileSpan);
+
+tracer.endSpan(pipelineSpan);
+
+// 输出 JSON Lines 格式，可被 Jaeger / Zipkin / 自定义仪表盘解析
+fs.writeFileSync('.gitnexus/trace.jsonl', tracer.export().map(s => JSON.stringify(s)).join('\n'));
+```
+
+### 4. 可观测性数据汇总文件
+
+每次索引完成后，生成一个结构化的 `index-report.json`：
+
+```json
+{
+  "repo": "percona-server",
+  "commit": "abc123",
+  "startedAt": "2026-05-24T10:00:00Z",
+  "completedAt": "2026-05-24T10:35:00Z",
+  "totalDurationMs": 2100000,
+  "phases": [
+    {
+      "name": "scan",
+      "durationMs": 45000,
+      "itemsProcessed": 21032,
+      "itemsPerSecond": 467,
+      "peakMemoryMB": 512
+    },
+    {
+      "name": "crossFile",
+      "durationMs": 420000,
+      "itemsProcessed": 21032,
+      "itemsPerSecond": 50,
+      "peakMemoryMB": 6144,
+      "subPhases": [
+        { "name": "symbolIndex", "durationMs": 120000, "itemCount": 1245678 },
+        { "name": "edgeResolution", "durationMs": 300000, "itemCount": 89012345 }
+      ]
+    },
+    {
+      "name": "scopeResolution",
+      "durationMs": 780000,
+      "itemsProcessed": 5432109,
+      "itemsPerSecond": 6964,
+      "peakMemoryMB": 8192,
+      "errors": []
+    }
+  ],
+  "traceFile": ".gitnexus/trace.jsonl",
+  "logFile": ".gitnexus/sync-phase.log"
+}
+```
+
+该文件可被：
+- **CI 系统**解析，用于趋势分析（"本次索引比上周快还是慢？"）
+- **告警系统**读取，发现异常指标（内存突增、吞吐量骤降）
+- **开发者**直接查看，了解每个阶段的详细耗时
+
 ## 实施顺序
 
 1. **立即（2 小时）**：部署 `syncLog` 同步日志记录器到 `runScopeResolution` 和 `crossFile` 阶段
 2. **短期（1 天）**：将 `runScopeResolution` 转换为异步，每 10K 引用站点插入 `yieldControl()`
-3. **中期（3 天）**：为所有长时间运行的同步阶段（`crossFile`、`communities`）添加异步让步
-4. **持续**：在每个子阶段添加计时和吞吐量统计
+3. **中期（2 天）**：实现 `PhaseMetricsCollector` + `PhaseHealthMonitor`，每个阶段自动收集指标和心跳
+4. **中期（3 天）**：实现 `PipelineTracer`，生成 `index-report.json` 和 `trace.jsonl`
+5. **持续**：在每个子阶段添加计时和吞吐量统计，建立历史趋势基线
