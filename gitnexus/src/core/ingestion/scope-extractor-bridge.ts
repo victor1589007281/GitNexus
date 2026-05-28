@@ -37,6 +37,14 @@ export type ScopeBridgeWarn = (message: string) => void;
  * provider hasn't migrated / the extractor throws. Never propagates
  * exceptions.
  */
+const DEFAULT_MAX_SCOPE_FILE_SIZE_KB = 256;
+
+function getMaxScopeFileSizeBytes(): number {
+  const env = process.env.GITNEXUS_MAX_SCOPE_FILE_SIZE_KB;
+  const kb = env !== undefined ? parseInt(env, 10) : DEFAULT_MAX_SCOPE_FILE_SIZE_KB;
+  return Number.isNaN(kb) ? DEFAULT_MAX_SCOPE_FILE_SIZE_KB * 1024 : kb * 1024;
+}
+
 export function extractParsedFile(
   provider: LanguageProvider,
   sourceText: string,
@@ -46,8 +54,22 @@ export function extractParsedFile(
 ): ParsedFile | undefined {
   if (provider.emitScopeCaptures === undefined) return undefined;
   if (sourceText.trim().length === 0) return undefined;
+
+  const maxBytes = getMaxScopeFileSizeBytes();
+  if (sourceText.length > maxBytes) {
+    const message = `scope extraction skipped for ${filePath} (${(sourceText.length / 1024).toFixed(0)}KB > ${(maxBytes / 1024).toFixed(0)}KB threshold). Set GITNEXUS_MAX_SCOPE_FILE_SIZE_KB to override.`;
+    if (onWarn !== undefined) onWarn(message);
+    logger.warn(message);
+    return undefined;
+  }
   try {
     const captures = provider.emitScopeCaptures(sourceText, filePath, cachedTree);
+    // Empty captures means the file is unparseable (e.g. tree-sitter ERROR root)
+    // or has no extractable content. Skip it rather than creating a useless
+    // synthetic ParsedFile that wastes time in scopeResolution.
+    if (captures.length === 0) {
+      return undefined;
+    }
     return extractScope(captures, filePath, provider);
   } catch (err) {
     const message = `scope extraction failed for ${filePath}: ${

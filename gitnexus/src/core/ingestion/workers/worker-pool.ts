@@ -755,9 +755,23 @@ export const createWorkerPool = (
         onProgress(next);
       };
 
-      const replaceWorker = async (workerIndex: number): Promise<boolean> => {
+      const replaceWorker = async (
+        workerIndex: number,
+        options?: { terminateOld?: boolean },
+      ): Promise<boolean> => {
         const existing = workers[workerIndex];
-        await existing?.terminate().catch(() => undefined);
+        if (options?.terminateOld !== false) {
+          await existing?.terminate().catch(() => undefined);
+        } else if (existing) {
+          // Soft-drop: do NOT terminate a worker that may be stuck in native
+          // code (terminating during tree-sitter parsing triggers Napi::Error
+          // aborts). Detach late-event handlers and let the orphan thread
+          // finish/crash on its own without taking the main process down.
+          existing.on('error', () => {});
+          existing.on('exit', () => {});
+          const w = existing as unknown as { unref?: () => void };
+          if (typeof w.unref === 'function') w.unref();
+        }
         workers[workerIndex] = undefined;
         if (stopped) return false;
         const replacement = spawnWorker(workerUrl);
@@ -893,6 +907,7 @@ export const createWorkerPool = (
         workerIndex: number,
         reason: string,
         excludePaths: readonly string[],
+        options?: { terminateOld?: boolean },
       ) => {
         if (stopped) return;
         consecutiveFailuresPerSlot[workerIndex]++;
@@ -922,7 +937,14 @@ export const createWorkerPool = (
             `Worker ${workerIndex} exceeded respawn budget; dropping slot.`,
           );
           const dead = workers[workerIndex];
-          await dead?.terminate().catch(() => undefined);
+          if (options?.terminateOld !== false) {
+            await dead?.terminate().catch(() => undefined);
+          } else if (dead) {
+            dead.on('error', () => {});
+            dead.on('exit', () => {});
+            const w = dead as unknown as { unref?: () => void };
+            if (typeof w.unref === 'function') w.unref();
+          }
           workers[workerIndex] = undefined;
           activeSlots.delete(workerIndex);
           if (activeSlots.size === 0) {
@@ -945,7 +967,7 @@ export const createWorkerPool = (
           },
           `Worker ${workerIndex} died; respawning slot (attempt ${respawnCount[workerIndex]}/${poolOptions.maxRespawnsPerSlot}).`,
         );
-        const respawned = await replaceWorker(workerIndex);
+        const respawned = await replaceWorker(workerIndex, options);
         if (!respawned) {
           activeSlots.delete(workerIndex);
           if (activeSlots.size === 0) {
@@ -1211,7 +1233,9 @@ export const createWorkerPool = (
                   activeWorkers--;
                   busySlots.delete(workerIndex);
                   requeueRemainder(job, decision.excludePaths);
-                  await handleWorkerDeath(workerIndex, decision.reason, decision.excludePaths);
+                  await handleWorkerDeath(workerIndex, decision.reason, decision.excludePaths, {
+                    terminateOld: false,
+                  });
                   if (stopped) return;
                   if (activeSlots.has(workerIndex)) runWorker(workerIndex);
                   wakeIdleSlots();
@@ -1256,7 +1280,12 @@ export const createWorkerPool = (
                       `Worker ${workerIndex} hit consecutive-failure threshold on idle-timeout retry; tripping circuit breaker.`,
                     );
                     const dead = workers[workerIndex];
-                    await dead?.terminate().catch(() => undefined);
+                    if (dead) {
+                      dead.on('error', () => {});
+                      dead.on('exit', () => {});
+                      const w = dead as unknown as { unref?: () => void };
+                      if (typeof w.unref === 'function') w.unref();
+                    }
                     workers[workerIndex] = undefined;
                     activeSlots.delete(workerIndex);
                     tripBreaker(
@@ -1279,11 +1308,16 @@ export const createWorkerPool = (
                       `Worker ${workerIndex} exceeded respawn budget during idle-timeout retry; dropping slot.`,
                     );
                     const dead = workers[workerIndex];
-                    await dead?.terminate().catch(() => undefined);
+                    if (dead) {
+                      dead.on('error', () => {});
+                      dead.on('exit', () => {});
+                      const w = dead as unknown as { unref?: () => void };
+                      if (typeof w.unref === 'function') w.unref();
+                    }
                     workers[workerIndex] = undefined;
                     activeSlots.delete(workerIndex);
                   } else {
-                    const respawned = await replaceWorker(workerIndex);
+                    const respawned = await replaceWorker(workerIndex, { terminateOld: false });
                     if (!respawned) {
                       activeSlots.delete(workerIndex);
                     }

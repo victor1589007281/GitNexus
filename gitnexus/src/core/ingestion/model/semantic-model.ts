@@ -93,7 +93,12 @@ import { createTypeRegistry } from './type-registry.js';
 import { createMethodRegistry } from './method-registry.js';
 import { createFieldRegistry } from './field-registry.js';
 import type { SymbolDefinition } from 'gitnexus-shared';
-import type { SymbolTableReader, SymbolTableWriter, AddMetadata } from './symbol-table.js';
+import type {
+  SymbolTableReader,
+  SymbolTableWriter,
+  AddMetadata,
+  InternalSymbolTable,
+} from './symbol-table.js';
 import { createSymbolTable } from './symbol-table.js';
 import { createRegistrationTable } from './registration-table.js';
 import type { ScopeResolutionIndexes } from './scope-resolution-indexes.js';
@@ -164,6 +169,16 @@ export interface MutableSemanticModel extends SemanticModel {
    * fresh re-ingestion to attach a new bundle.
    */
   attachScopeIndexes(indexes: ScopeResolutionIndexes): void;
+  /** Serialize the model's registries and symbol table to plain arrays. */
+  snapshot(): {
+    symbols: ReturnType<InternalSymbolTable['snapshot']>;
+    types: ReturnType<MutableTypeRegistry['snapshot']>;
+    methods: ReturnType<MutableMethodRegistry['snapshot']>;
+    fields: ReturnType<MutableFieldRegistry['snapshot']>;
+    attachedScopes: ScopeResolutionIndexes | undefined;
+  };
+  /** Restore the model from a {@link snapshot} result. */
+  restore(data: ReturnType<MutableSemanticModel['snapshot']>): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +274,23 @@ export const createSemanticModel = (): MutableSemanticModel => {
     getStats: rawSymbols.getStats,
   };
 
+  const snapshot = () => ({
+    symbols: rawSymbols.snapshot(),
+    types: types.snapshot(),
+    methods: methods.snapshot(),
+    fields: fields.snapshot(),
+    attachedScopes,
+  });
+
+  const restore = (data: ReturnType<typeof snapshot>) => {
+    cascadeClear();
+    rawSymbols.restore(data.symbols);
+    types.restore(data.types);
+    methods.restore(data.methods);
+    fields.restore(data.fields);
+    attachedScopes = data.attachedScopes;
+  };
+
   return {
     types,
     methods,
@@ -269,5 +301,7 @@ export const createSemanticModel = (): MutableSemanticModel => {
     },
     clear: cascadeClear,
     attachScopeIndexes,
+    snapshot,
+    restore,
   };
 };

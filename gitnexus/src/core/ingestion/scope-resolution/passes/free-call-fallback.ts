@@ -89,6 +89,10 @@ export function emitFreeCallFallback(
   let emitted = 0;
   const seen = new Set<string>();
 
+  // Caches for graph-id resolution in the hot edge-emission loop.
+  const callerCache = new Map<string, string | undefined>();
+  const defCache = new Map<string, string | undefined>();
+
   // Build an O(1) simple-name -> callable defs index over scopes.defs once
   // per pass so pickUniqueGlobalCallable doesn't re-scan defs.byId.values()
   // per call site. Same name + callable-kind filter that the previous scan
@@ -336,9 +340,15 @@ export function emitFreeCallFallback(
         );
       }
       if (fnDef === undefined) continue;
-      const callerGraphId = resolveCallerGraphId(site.inScope, scopes, nodeLookup);
+      const callerGraphId = resolveCallerGraphId(
+        site.inScope,
+        scopes,
+        nodeLookup,
+        callerCache,
+        defCache,
+      );
       if (callerGraphId === undefined) continue;
-      const tgtGraphId = resolveDefGraphId(fnDef.filePath, fnDef, nodeLookup);
+      const tgtGraphId = resolveDefGraphId(fnDef.filePath, fnDef, nodeLookup, defCache);
       if (tgtGraphId === undefined) continue;
       // Always mark the site as handled — even when the dedup-collapse
       // means we don't add a new edge — so `emit-references` skips its

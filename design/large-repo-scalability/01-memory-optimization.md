@@ -1,5 +1,19 @@
 # 设计：crossFile 阶段内存与时间双重优化
 
+## 实现状态
+
+> Updated: 2026-05-27 | **Status: 已完成**
+
+| 方案 | 状态 | 说明 |
+|------|------|------|
+| CompactEdgeStore（Typed Arrays + CSR） | ✅ 已实现 | `src/core/ingestion/graph/compact-edge-store.ts` — StringPool + Uint32Array/Uint8Array 存储，CSR 视图，~5× 内存压缩 |
+| CompactSymbolIndex（两阶段哈希压缩） | ✅ 已实现 | `src/core/ingestion/graph/compact-symbol-index.ts` — 构建期 Map + 冻结后排序 Uint32Array，O(log N) 二分查找 |
+| FileEdgeSink（批次增量刷盘） | ✅ 已实现 | `src/core/ingestion/graph/file-edge-sink.ts` — 顺序追加二进制格式，批次级崩溃安全 |
+| Worker 并行批处理（crossFile） | ✅ 已实现 | `src/core/ingestion/workers/cross-file-worker.ts` — Transferable ArrayBuffer 零拷贝传回主线程 |
+| cross-file-worker.ts | ✅ 已实现 | `src/core/ingestion/workers/cross-file-worker.ts` — 接收文件批次 + 符号表快照，返回 CompactEdgeStore |
+
+---
+
 ## 问题
 
 `crossFile` 阶段在索引大型仓库时同时遭遇**内存爆炸**与**执行时间过长**两个瓶颈：

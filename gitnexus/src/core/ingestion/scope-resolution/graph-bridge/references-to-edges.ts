@@ -44,9 +44,17 @@ export function emitReferencesViaLookup(
   let emitted = 0;
   let skipped = 0;
   const seen = new Set<string>();
+  const callerCache = new Map<ScopeId, string | undefined>();
+  const defCache = new Map<string, string | undefined>();
 
   for (const [fromScope, refs] of referenceIndex.bySourceScope) {
-    const callerGraphId = resolveCallerGraphId(fromScope, scopes, nodeLookup);
+    const callerGraphId = resolveCallerGraphId(
+      fromScope,
+      scopes,
+      nodeLookup,
+      callerCache,
+      defCache,
+    );
     if (callerGraphId === undefined) {
       skipped += refs.length;
       continue;
@@ -68,7 +76,7 @@ export function emitReferencesViaLookup(
         skipped++;
         continue;
       }
-      const targetGraphId = resolveDefGraphId(targetDef.filePath, targetDef, nodeLookup);
+      const targetGraphId = resolveDefGraphId(targetDef.filePath, targetDef, nodeLookup, defCache);
       if (targetGraphId === undefined) {
         skipped++;
         continue;

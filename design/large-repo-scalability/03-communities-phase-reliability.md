@@ -1,5 +1,18 @@
 # 设计：communities 阶段超时与可靠性
 
+## 实现状态
+
+> Updated: 2026-05-27 | **Status: 已完成**
+
+| 方案 | 状态 | 说明 |
+|------|------|------|
+| Worker 线程执行 Leiden | ✅ 已实现 | `community-processor.ts` 内 `runLeidenInWorker()` 创建 Worker 调用 `leiden.detailed()` |
+| 超时 + `worker.terminate()` | ✅ 已实现 | 60s 超时定时器，超时调用 `worker.terminate()`，含 `settled` 防重入保护 |
+| 超时降级回退 | ✅ 已实现 | 超时后所有节点归入社区 0，索引继续，不损失核心边沿数据 |
+| 紧凑二进制图序列化 | ✅ 已实现 | `src/core/ingestion/community/compact-graph-serializer.ts` + `community-worker.ts` 双模式支持；大型图（≥50K 边）自动切至 Uint32Array 传输，~3× 数据量减少 |
+
+---
+
 ## 问题
 
 `communitiesPhase` 使用 `graphology-communities-leiden` 的 `leiden.detailed()` 检测知识图中的社区。对于大型图，这表现出两个严重故障：

@@ -48,7 +48,11 @@ import { ASTCache, createASTCache } from '../ast-cache.js';
 import { type PipelineProgress, getLanguageFromFilename } from 'gitnexus-shared';
 import { readFileContents } from '../filesystem-walker.js';
 import { isLanguageAvailable } from '../../tree-sitter/parser-loader.js';
-import { createWorkerPool, WorkerPoolInitializationError } from '../workers/worker-pool.js';
+import {
+  createWorkerPool,
+  WorkerPoolInitializationError,
+  resolveAutoPoolSize,
+} from '../workers/worker-pool.js';
 import type { WorkerPool } from '../workers/worker-pool.js';
 import type {
   ExtractedAssignment,
@@ -110,6 +114,12 @@ function resolveChunkByteBudget(options?: PipelineOptions): number {
   const env = Number(process.env.GITNEXUS_CHUNK_BYTE_BUDGET);
   if (Number.isFinite(env) && env > 0) return env;
   return DEFAULT_CHUNK_BYTE_BUDGET;
+}
+
+function resolveNumParsePools(): number {
+  const env = Number(process.env.GITNEXUS_PARSE_POOLS);
+  if (Number.isInteger(env) && env >= 1) return env;
+  return 1;
 }
 
 // ── Main parse + resolve function ──────────────────────────────────────────
@@ -270,11 +280,12 @@ export async function runChunkedParseAndResolve(
     !options?.skipWorkers &&
     options?.workerPoolSize !== 0 &&
     (totalParseable >= MIN_FILES_FOR_WORKERS || totalBytes >= MIN_BYTES_FOR_WORKERS);
-  let workerPool: WorkerPool | undefined;
-  let workerPoolDisabled = false;
-  const getOrCreateWorkerPool = (): WorkerPool | undefined => {
-    if (!shouldUseWorkers || workerPoolDisabled) return undefined;
-    if (workerPool) return workerPool;
+  const numParsePools = Math.min(resolveNumParsePools(), numChunks);
+  const workerPools: WorkerPool[] = [];
+  const poolDisabled: boolean[] = new Array(numParsePools).fill(false);
+  const getOrCreateWorkerPool = (poolIdx: number): WorkerPool | undefined => {
+    if (!shouldUseWorkers || poolDisabled[poolIdx]) return undefined;
+    if (workerPools[poolIdx]) return workerPools[poolIdx];
     try {
       // U20.U3 test-only injection: integration tests pass a custom
       // worker script URL via `workerUrlForTest` (mirrors the
@@ -304,13 +315,26 @@ export async function runChunkedParseAndResolve(
           workerUrl = pathToFileURL(distWorker);
         }
       }
-      workerPool = createWorkerPool(workerUrl, options?.workerPoolSize);
-      return workerPool;
+      const envTimeout = Number(process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS);
+      const totalPoolSize = options?.workerPoolSize ?? resolveAutoPoolSize();
+      const perPoolSize = Math.max(1, Math.floor(totalPoolSize / numParsePools));
+      workerPools[poolIdx] = createWorkerPool(workerUrl, perPoolSize, {
+        subBatchIdleTimeoutMs:
+          Number.isInteger(envTimeout) && envTimeout > 0 ? envTimeout : 300_000,
+        // Lower sub-batch byte limit so small chunks (~2 MB) are split across
+        // multiple workers instead of being sent as a single job to one worker.
+        // This keeps worker slots saturated on repos whose chunkByteBudget
+        // produces many sub-8 MB chunks (e.g. C++ repos with 50-400 files per
+        // chunk). 256 KB ≈ 8-32 files per job, giving 4-15× parallelism within
+        // each chunk with negligible postMessage overhead.
+        subBatchMaxBytes: 256 * 1024,
+      });
+      return workerPools[poolIdx];
     } catch (err) {
-      workerPoolDisabled = true;
+      poolDisabled[poolIdx] = true;
       logger.warn(
-        { err: (err as Error).message },
-        'Worker pool creation failed, using sequential fallback:',
+        { err: (err as Error).message, poolIdx },
+        `Worker pool ${poolIdx} creation failed, using sequential fallback:`,
       );
       return undefined;
     }
@@ -318,17 +342,11 @@ export async function runChunkedParseAndResolve(
 
   let filesParsedSoFar = 0;
 
-  // Two caches with different lifetimes:
-  //   - `astCache` (chunk-local, cleared between chunks) — call /
-  //     heritage / import processors read it during parse to avoid
-  //     re-parsing within the same chunk.
-  //   - `scopeTreeCache` (total-parseable-sized, never cleared by
-  //     parse-impl) — exposed via ParseOutput so scope-resolution can
-  //     skip a second tree-sitter parse. Worker-mode parses don't
-  //     populate either; consumers fall back to a fresh parse.
+  // `scopeTreeCache` (total-parseable-sized, never cleared by
+  // parse-impl) — exposed via ParseOutput so scope-resolution can
+  // skip a second tree-sitter parse. Worker-mode parses don't
+  // populate it; consumers fall back to a fresh parse.
   // See plan docs/plans/2026-04-20-002-perf-parse-heritage-mro-plan.md (Unit 4).
-  const maxChunkFiles = chunks.reduce((max, c) => Math.max(max, c.length), 0);
-  let astCache = createASTCache(maxChunkFiles);
   const scopeTreeCache = createASTCache(Math.max(parseableScanned.length, 1));
 
   // Build import resolution context once — suffix index, file lists, resolve cache.
@@ -419,265 +437,291 @@ export async function runChunkedParseAndResolve(
     // the env can't change mid-run.
     const verboseThroughputLog = isDev || isVerboseIngestionEnabled();
 
+    // Pre-compute base file counts for accurate progress reporting when
+    // chunks run concurrently out of order.
+    const baseFilesForChunk: number[] = new Array(numChunks);
+    let runningTotal = 0;
+    for (let i = 0; i < numChunks; i++) {
+      baseFilesForChunk[i] = runningTotal;
+      runningTotal += chunks[i].length;
+    }
+
+    const poolPromises: Promise<void>[] = new Array(numParsePools).fill(Promise.resolve());
+    let anyPoolFailed = false;
+
     for (let chunkIdx = 0; chunkIdx < numChunks; chunkIdx++) {
-      const chunkPaths = chunks[chunkIdx];
-      // Start wall-clock for the per-chunk throughput log emitted at end
-      // of this iteration. The gate is computed once above; here we just
-      // sample the clock if the gate is on. Computed when either
-      // NODE_ENV=development OR the operator passed `--verbose`
-      // (GITNEXUS_VERBOSE) — the previous `isDev`-only gate meant
-      // operators running `gitnexus analyze --verbose` in production
-      // never saw the log (M3 from PR #1693 review).
-      const chunkStartMs: number | null = verboseThroughputLog ? Date.now() : null;
+      const poolIdx = chunkIdx % numParsePools;
+      poolPromises[poolIdx] = poolPromises[poolIdx].then(async () => {
+        const chunkPaths = chunks[chunkIdx];
+        const chunkStartMs: number | null = verboseThroughputLog ? Date.now() : null;
 
-      const chunkContentPromise = chunkContentPromises[chunkIdx];
-      if (!chunkContentPromise) {
-        throw new Error(`Missing prefetched parse chunk ${chunkIdx + 1}/${numChunks}`);
-      }
-      const chunkContents = await chunkContentPromise;
-      chunkContentPromises[chunkIdx] = undefined; // release the in-memory copy
-      startChunkPrefetch(chunkIdx + parseChunkConcurrency);
-      const chunkFiles: Array<{ path: string; content: string }> = [];
-      for (const p of chunkPaths) {
-        const content = chunkContents.get(p);
-        if (content !== undefined) chunkFiles.push({ path: p, content });
-      }
-
-      // Compute the chunk's content-hash signature (if cache available).
-      let chunkHash: string | null = null;
-      if (parseCache) {
-        const entries = chunkFiles.map((f) => ({
-          filePath: f.path,
-          contentHash: fileContentHash(f.content),
-        }));
-        chunkHash = computeChunkHash(entries);
-      }
-
-      let chunkWorkerData: WorkerExtractedData | null;
-      const cachedRaw = chunkHash && parseCache ? parseCache.entries.get(chunkHash) : undefined;
-
-      // Track every chunk hash we touched so the orchestrator can
-      // prune stale entries (chunks whose composition no longer
-      // corresponds to a live chunk in the current scan) before saving.
-      if (parseCache && chunkHash) parseCache.usedKeys.add(chunkHash);
-
-      if (cachedRaw && cachedRaw.length > 0) {
-        // Cache hit: replay the cached worker output through the same
-        // merge logic the live worker path uses.
-        chunkCacheHits++;
-        chunkWorkerData = mergeChunkResults(graph, symbolTable, cachedRaw);
-        if (isDev) {
-          logger.info(
-            `📦 parse-cache HIT: chunk ${chunkIdx + 1}/${numChunks} (${chunkFiles.length} files, ${chunkHash?.slice(0, 8) ?? 'unknown'})`,
-          );
+        const chunkContentPromise = chunkContentPromises[chunkIdx];
+        if (!chunkContentPromise) {
+          throw new Error(`Missing prefetched parse chunk ${chunkIdx + 1}/${numChunks}`);
         }
-        // Progress update so UI advances even on a cache hit.
-        const cachedFiles = chunkFiles.length;
-        onProgress({
-          phase: 'parsing',
-          // Parse phase covers 20-70 (50 points). Deferred extraction below
-          // takes 70-95 so the UI advances through the (potentially long)
-          // resolution stages instead of holding at 82 (M2 from PR #1693
-          // review).
-          percent: Math.round(20 + ((filesParsedSoFar + cachedFiles) / totalParseable) * 50),
-          message: `Parsing chunk ${chunkIdx + 1}/${numChunks} (cache)...`,
-          stats: {
-            filesProcessed: filesParsedSoFar + cachedFiles,
-            totalFiles: totalParseable,
-            nodesCreated: graph.nodeCount,
-          },
-        });
-      } else {
-        // Cache miss: dispatch to workers, capture the raw results, store
-        // them under the chunk hash for the next run.
-        chunkCacheMisses++;
-        const rawResults: ParseWorkerResult[] = [];
-        const progressForChunk = (current: number, _total: number, filePath: string) => {
-          const globalCurrent = filesParsedSoFar + current;
-          // Parse phase covers 20-70 (M2). Deferred extraction handles 70-95.
-          const parsingProgress = 20 + (globalCurrent / totalParseable) * 50;
+        const chunkContents = await chunkContentPromise;
+        chunkContentPromises[chunkIdx] = undefined;
+        startChunkPrefetch(chunkIdx + parseChunkConcurrency);
+        const chunkFiles: Array<{ path: string; content: string }> = [];
+        for (const p of chunkPaths) {
+          const content = chunkContents.get(p);
+          if (content !== undefined) chunkFiles.push({ path: p, content });
+        }
+
+        // Compute the chunk's content-hash signature (if cache available).
+        let chunkHash: string | null = null;
+        if (parseCache) {
+          const entries = chunkFiles.map((f) => ({
+            filePath: f.path,
+            contentHash: fileContentHash(f.content),
+          }));
+          chunkHash = computeChunkHash(entries);
+        }
+
+        let chunkWorkerData: WorkerExtractedData | null;
+        const cachedRaw = chunkHash && parseCache ? parseCache.entries.get(chunkHash) : undefined;
+
+        // Track every chunk hash we touched so the orchestrator can
+        // prune stale entries (chunks whose composition no longer
+        // corresponds to a live chunk in the current scan) before saving.
+        if (parseCache && chunkHash) parseCache.usedKeys.add(chunkHash);
+
+        let chunkAstCache: ReturnType<typeof createASTCache> | undefined;
+
+        if (cachedRaw && cachedRaw.length > 0) {
+          // Cache hit: replay the cached worker output through the same
+          // merge logic the live worker path uses.
+          chunkCacheHits++;
+          chunkWorkerData = mergeChunkResults(graph, symbolTable, cachedRaw);
+          if (isDev) {
+            logger.info(
+              `📦 parse-cache HIT: chunk ${chunkIdx + 1}/${numChunks} (${chunkFiles.length} files, ${chunkHash?.slice(0, 8) ?? 'unknown'})`,
+            );
+          }
+          // Progress update so UI advances even on a cache hit.
+          const cachedFiles = chunkFiles.length;
+          const globalParsed = baseFilesForChunk[chunkIdx] + cachedFiles;
           onProgress({
             phase: 'parsing',
-            percent: Math.round(parsingProgress),
-            message: `Parsing chunk ${chunkIdx + 1}/${numChunks}...`,
-            detail: filePath,
+            // Parse phase covers 20-70 (50 points). Deferred extraction below
+            // takes 70-95 so the UI advances through the (potentially long)
+            // resolution stages instead of holding at 82 (M2 from PR #1693
+            // review).
+            percent: Math.round(20 + (globalParsed / totalParseable) * 50),
+            message: `Parsing chunk ${chunkIdx + 1}/${numChunks} (cache)...`,
             stats: {
-              filesProcessed: globalCurrent,
+              filesProcessed: globalParsed,
               totalFiles: totalParseable,
               nodesCreated: graph.nodeCount,
             },
           });
-        };
-        const activeWorkerPool = getOrCreateWorkerPool();
-        try {
-          chunkWorkerData = await processParsing(
-            graph,
-            chunkFiles,
-            symbolTable,
-            astCache,
-            scopeTreeCache,
-            progressForChunk,
-            activeWorkerPool,
-            // Capture raw results only when we have a cache to write to —
-            // otherwise we'd retain extra arrays for nothing.
-            parseCache && chunkHash && activeWorkerPool ? rawResults : undefined,
-          );
-        } catch (err) {
-          if (!(err instanceof WorkerPoolInitializationError)) throw err;
-          logger.warn(
-            {
-              err: err.message,
-              readinessFailures: err.readinessFailures,
-            },
-            'Worker pool initialization failed, using sequential fallback:',
-          );
-          rawResults.length = 0;
-          workerPoolDisabled = true;
-          const failedPool = workerPool;
-          workerPool = undefined;
-          await failedPool?.terminate().catch(() => undefined);
-          chunkWorkerData = await processParsing(
-            graph,
-            chunkFiles,
-            symbolTable,
-            astCache,
-            scopeTreeCache,
-            progressForChunk,
-            undefined,
-            undefined,
-          );
-        }
-        // Persist the raw results for this chunk hash. Sequential path
-        // doesn't populate rawResults (it writes directly to graph), so
-        // small repos without worker pool simply don't cache. That's fine.
-        //
-        // U20.U2: refuse the write when any chunk file is in the
-        // worker pool's cumulative quarantine snapshot. The chunkHash
-        // is computed from EVERY file in the chunk, but the pool's
-        // Layer 3 quarantine filters quarantined files out of dispatch
-        // — so `rawResults` is narrower than the chunkHash key implies.
-        // Caching it would silently replay incomplete results on the
-        // next run with unchanged content (the corruption class Codex's
-        // adversarial review of PR #1693 flagged).
-        //
-        // Skipping the write means the next analyze gets a cache miss
-        // for this chunk and re-dispatches against a fresh worker pool
-        // (quarantine is session-scoped — `createQuarantine` is called
-        // per-pool at worker-pool.ts), giving the quarantined file
-        // another chance. If quarantine fires again, U20.U1's
-        // sequential gap-fill still produces a complete graph for this
-        // run; the cache just stays empty for this chunk until a fully-
-        // clean dispatch lands.
-        if (parseCache && chunkHash && rawResults.length > 0) {
-          const quarantineSnapshot = workerPool?.getQuarantinedPaths?.() ?? [];
-          const quarantineSet = new Set(quarantineSnapshot);
-          const chunkHadQuarantine = chunkFiles.some((f) => quarantineSet.has(f.path));
-          if (chunkHadQuarantine) {
-            if (isDev) {
-              const quarantinedInChunk = chunkFiles.filter((f) => quarantineSet.has(f.path)).length;
-              logger.info(
-                `📦 parse-cache SKIP: chunk ${chunkIdx + 1}/${numChunks} ` +
-                  `had ${quarantinedInChunk} worker-quarantined file(s); ` +
-                  `next run will rediscover (${chunkHash.slice(0, 8)})`,
-              );
+        } else {
+          // Cache miss: dispatch to workers, capture the raw results, store
+          // them under the chunk hash for the next run.
+          chunkCacheMisses++;
+          const rawResults: ParseWorkerResult[] = [];
+          const progressForChunk = (current: number, _total: number, filePath: string) => {
+            const globalCurrent = baseFilesForChunk[chunkIdx] + current;
+            // Parse phase covers 20-70 (M2). Deferred extraction handles 70-95.
+            const parsingProgress = 20 + (globalCurrent / totalParseable) * 50;
+            onProgress({
+              phase: 'parsing',
+              percent: Math.round(parsingProgress),
+              message: `Parsing chunk ${chunkIdx + 1}/${numChunks}...`,
+              detail: filePath,
+              stats: {
+                filesProcessed: globalCurrent,
+                totalFiles: totalParseable,
+                nodesCreated: graph.nodeCount,
+              },
+            });
+          };
+          let activeWorkerPool: WorkerPool | undefined;
+          if (!anyPoolFailed) {
+            activeWorkerPool = getOrCreateWorkerPool(poolIdx);
+          }
+          chunkAstCache = createASTCache(chunkFiles.length);
+          try {
+            chunkWorkerData = await processParsing(
+              graph,
+              chunkFiles,
+              symbolTable,
+              chunkAstCache,
+              scopeTreeCache,
+              progressForChunk,
+              activeWorkerPool,
+              // Capture raw results only when we have a cache to write to —
+              // otherwise we'd retain extra arrays for nothing.
+              parseCache && chunkHash && activeWorkerPool ? rawResults : undefined,
+            );
+          } catch (err) {
+            if (!(err instanceof WorkerPoolInitializationError)) throw err;
+            anyPoolFailed = true;
+            for (const pool of workerPools) {
+              await pool?.terminate().catch(() => undefined);
             }
-          } else {
-            parseCache.entries.set(chunkHash, rawResults);
-            if (isDev) {
-              logger.info(
-                `📦 parse-cache MISS+store: chunk ${chunkIdx + 1}/${numChunks} (${chunkFiles.length} files, ${chunkHash.slice(0, 8)})`,
-              );
+            workerPools.length = 0;
+            rawResults.length = 0;
+            chunkWorkerData = await processParsing(
+              graph,
+              chunkFiles,
+              symbolTable,
+              chunkAstCache,
+              scopeTreeCache,
+              progressForChunk,
+              undefined,
+              undefined,
+            );
+          }
+          // Persist the raw results for this chunk hash. Sequential path
+          // doesn't populate rawResults (it writes directly to graph), so
+          // small repos without worker pool simply don't cache. That's fine.
+          //
+          // U20.U2: refuse the write when any chunk file is in the
+          // worker pool's cumulative quarantine snapshot. The chunkHash
+          // is computed from EVERY file in the chunk, but the pool's
+          // Layer 3 quarantine filters quarantined files out of dispatch
+          // — so `rawResults` is narrower than the chunkHash key implies.
+          // Caching it would silently replay incomplete results on the
+          // next run with unchanged content (the corruption class Codex's
+          // adversarial review of PR #1693 flagged).
+          //
+          // Skipping the write means the next analyze gets a cache miss
+          // for this chunk and re-dispatches against a fresh worker pool
+          // (quarantine is session-scoped — `createQuarantine` is called
+          // per-pool at worker-pool.ts), giving the quarantined file
+          // another chance. If quarantine fires again, U20.U1's
+          // sequential gap-fill still produces a complete graph for this
+          // run; the cache just stays empty for this chunk until a fully-
+          // clean dispatch lands.
+          if (parseCache && chunkHash && rawResults.length > 0) {
+            const quarantineSnapshot = workerPools.flatMap((p) => p.getQuarantinedPaths?.() ?? []);
+            const quarantineSet = new Set(quarantineSnapshot);
+            const chunkHadQuarantine = chunkFiles.some((f) => quarantineSet.has(f.path));
+            if (chunkHadQuarantine) {
+              if (isDev) {
+                const quarantinedInChunk = chunkFiles.filter((f) =>
+                  quarantineSet.has(f.path),
+                ).length;
+                logger.info(
+                  `📦 parse-cache SKIP: chunk ${chunkIdx + 1}/${numChunks} ` +
+                    `had ${quarantinedInChunk} worker-quarantined file(s); ` +
+                    `next run will rediscover (${chunkHash.slice(0, 8)})`,
+                );
+              }
+            } else {
+              parseCache.entries.set(chunkHash, rawResults);
+              if (isDev) {
+                logger.info(
+                  `📦 parse-cache MISS+store: chunk ${chunkIdx + 1}/${numChunks} (${chunkFiles.length} files, ${chunkHash.slice(0, 8)})`,
+                );
+              }
             }
           }
         }
-      }
 
-      // Per-chunk extraction passes (processImportsFromExtracted,
-      // processHeritageFromExtracted, processRoutesFromExtracted,
-      // synthesizeWildcardImportBindings, seedCrossFileReceiverTypes)
-      // moved out of the chunk loop into a single end-of-loop pass below.
-      // Reason: per-chunk extraction blocked the chunk loop on
-      // main-thread work between worker dispatches — workers sat idle
-      // and total CPU utilization plateaued at 4-5% on multi-core boxes.
-      // Deferring keeps workers busy chunk-after-chunk; resolution sees
-      // strictly-more-information (full repo graph) so cross-chunk import
-      // and heritage targets resolve at least as well as before.
-      if (chunkWorkerData) {
-        if (chunkNeedsSynthesis[chunkIdx]) {
-          anyChunkNeedsWildcardSynth = true;
-        }
-        for (const item of chunkWorkerData.imports) deferredWorkerImports.push(item);
-        for (const item of chunkWorkerData.calls) deferredWorkerCalls.push(item);
-        for (const item of chunkWorkerData.heritage) deferredWorkerHeritage.push(item);
-        for (const item of chunkWorkerData.constructorBindings)
-          deferredConstructorBindings.push(item);
-        // Aggregate worker-produced ParsedFile artifacts so scope-
-        // resolution can use them as a re-extraction cache (skips its
-        // own tree-sitter re-parse on warm runs).
-        if (chunkWorkerData.parsedFiles?.length) {
-          for (const item of chunkWorkerData.parsedFiles) allParsedFiles.push(item);
-        }
-        if (chunkWorkerData.assignments?.length) {
-          for (const item of chunkWorkerData.assignments) deferredAssignments.push(item);
-        }
+        // Per-chunk extraction passes (processImportsFromExtracted,
+        // processHeritageFromExtracted, processRoutesFromExtracted,
+        // synthesizeWildcardImportBindings, seedCrossFileReceiverTypes)
+        // moved out of the chunk loop into a single end-of-loop pass below.
+        // Reason: per-chunk extraction blocked the chunk loop on
+        // main-thread work between worker dispatches — workers sat idle
+        // and total CPU utilization plateaued at 4-5% on multi-core boxes.
+        // Deferring keeps workers busy chunk-after-chunk; resolution sees
+        // strictly-more-information (full repo graph) so cross-chunk import
+        // and heritage targets resolve at least as well as before.
+        if (chunkWorkerData) {
+          if (chunkNeedsSynthesis[chunkIdx]) {
+            anyChunkNeedsWildcardSynth = true;
+          }
+          for (const item of chunkWorkerData.imports) deferredWorkerImports.push(item);
+          for (const item of chunkWorkerData.calls) deferredWorkerCalls.push(item);
+          for (const item of chunkWorkerData.heritage) deferredWorkerHeritage.push(item);
+          for (const item of chunkWorkerData.constructorBindings)
+            deferredConstructorBindings.push(item);
+          // Aggregate worker-produced ParsedFile artifacts so scope-
+          // resolution can use them as a re-extraction cache (skips its
+          // own tree-sitter re-parse on warm runs).
+          if (chunkWorkerData.parsedFiles?.length) {
+            for (const item of chunkWorkerData.parsedFiles) allParsedFiles.push(item);
+          }
+          if (chunkWorkerData.assignments?.length) {
+            for (const item of chunkWorkerData.assignments) deferredAssignments.push(item);
+          }
 
-        if (chunkWorkerData.fileScopeBindings?.length) {
-          for (const { filePath, bindings } of chunkWorkerData.fileScopeBindings) {
-            if (typeof filePath !== 'string' || filePath.length === 0) continue;
-            if (!Array.isArray(bindings)) continue;
-            const entries: BindingEntry[] = [];
-            for (const tuple of bindings) {
-              if (!Array.isArray(tuple) || tuple.length !== 2) continue;
-              const [varName, typeName] = tuple;
-              if (typeof varName !== 'string' || typeof typeName !== 'string') continue;
-              entries.push({ scope: '', varName, typeName });
-            }
-            if (entries.length > 0) {
-              bindingAccumulator.appendFile(filePath, entries);
+          if (chunkWorkerData.fileScopeBindings?.length) {
+            for (const { filePath, bindings } of chunkWorkerData.fileScopeBindings) {
+              if (typeof filePath !== 'string' || filePath.length === 0) continue;
+              if (!Array.isArray(bindings)) continue;
+              const entries: BindingEntry[] = [];
+              for (const tuple of bindings) {
+                if (!Array.isArray(tuple) || tuple.length !== 2) continue;
+                const [varName, typeName] = tuple;
+                if (typeof varName !== 'string' || typeof typeName !== 'string') continue;
+                entries.push({ scope: '', varName, typeName });
+              }
+              if (entries.length > 0) {
+                bindingAccumulator.appendFile(filePath, entries);
+              }
             }
           }
+          if (chunkWorkerData.fetchCalls?.length) {
+            for (const item of chunkWorkerData.fetchCalls) allFetchCalls.push(item);
+          }
+          if (chunkWorkerData.routes?.length) {
+            for (const item of chunkWorkerData.routes) allExtractedRoutes.push(item);
+          }
+          if (chunkWorkerData.decoratorRoutes?.length) {
+            for (const item of chunkWorkerData.decoratorRoutes) allDecoratorRoutes.push(item);
+          }
+          if (chunkWorkerData.toolDefs?.length) {
+            for (const item of chunkWorkerData.toolDefs) allToolDefs.push(item);
+          }
+          if (chunkWorkerData.ormQueries?.length) {
+            for (const item of chunkWorkerData.ormQueries) allORMQueries.push(item);
+          }
+        } else {
+          if (!chunkAstCache) chunkAstCache = createASTCache(chunkFiles.length);
+          await processImports(
+            graph,
+            chunkFiles,
+            chunkAstCache,
+            ctx,
+            undefined,
+            repoPath,
+            allPaths,
+          );
+          sequentialChunkPaths.push(chunkPaths);
         }
-        if (chunkWorkerData.fetchCalls?.length) {
-          for (const item of chunkWorkerData.fetchCalls) allFetchCalls.push(item);
-        }
-        if (chunkWorkerData.routes?.length) {
-          for (const item of chunkWorkerData.routes) allExtractedRoutes.push(item);
-        }
-        if (chunkWorkerData.decoratorRoutes?.length) {
-          for (const item of chunkWorkerData.decoratorRoutes) allDecoratorRoutes.push(item);
-        }
-        if (chunkWorkerData.toolDefs?.length) {
-          for (const item of chunkWorkerData.toolDefs) allToolDefs.push(item);
-        }
-        if (chunkWorkerData.ormQueries?.length) {
-          for (const item of chunkWorkerData.ormQueries) allORMQueries.push(item);
-        }
-      } else {
-        await processImports(graph, chunkFiles, astCache, ctx, undefined, repoPath, allPaths);
-        sequentialChunkPaths.push(chunkPaths);
-      }
 
-      filesParsedSoFar += chunkFiles.length;
-      astCache.clear();
+        chunkAstCache?.clear();
 
-      // Throughput observability (U3): emit a per-chunk metrics line
-      // under verbose ingestion mode so operators can verify CPU
-      // utilization moved + tune `--workers` / batch sizes without
-      // guessing. Cheap snapshot — just reads pool closure state.
-      if (verboseThroughputLog && chunkStartMs !== null) {
-        const elapsedMs = Date.now() - chunkStartMs;
-        const filesPerSec = elapsedMs > 0 ? (chunkFiles.length * 1000) / elapsedMs : 0;
-        const stats = workerPool?.getStats?.();
-        const poolFrag = stats
-          ? ` pool: ${stats.activeSlots}/${stats.size} active, ` +
-            `${stats.quarantined} quarantined${stats.poolBroken ? ', BROKEN' : ''}`
-          : ' (sequential)';
-        logger.info(
-          `📊 chunk ${chunkIdx + 1}/${numChunks}: ${chunkFiles.length} files in ${elapsedMs}ms ` +
-            `(${filesPerSec.toFixed(1)} files/s)${poolFrag}`,
-        );
-      }
+        // Throughput observability (U3): emit a per-chunk metrics line
+        // under verbose ingestion mode so operators can verify CPU
+        // utilization moved + tune `--workers` / batch sizes without
+        // guessing. Cheap snapshot — just reads pool closure state.
+        if (verboseThroughputLog && chunkStartMs !== null) {
+          const elapsedMs = Date.now() - chunkStartMs;
+          const filesPerSec = elapsedMs > 0 ? (chunkFiles.length * 1000) / elapsedMs : 0;
+          const poolStats = workerPools
+            .map((p, i) => {
+              const stats = p?.getStats?.();
+              return stats
+                ? `pool${i}: ${stats.activeSlots}/${stats.size} active, ` +
+                    `${stats.quarantined} quarantined${stats.poolBroken ? ', BROKEN' : ''}`
+                : `pool${i}: (sequential)`;
+            })
+            .join(', ');
+          logger.info(
+            `📊 chunk ${chunkIdx + 1}/${numChunks}: ${chunkFiles.length} files in ${elapsedMs}ms ` +
+              `(${filesPerSec.toFixed(1)} files/s) [${poolStats}]`,
+          );
+        }
+      });
     }
+
+    await Promise.all(poolPromises);
+    filesParsedSoFar = totalParseable;
 
     if (isDev && parseCache && (chunkCacheHits > 0 || chunkCacheMisses > 0)) {
       logger.info(
@@ -913,10 +957,13 @@ export async function runChunkedParseAndResolve(
     deferredConstructorBindings.length = 0;
     deferredAssignments.length = 0;
   } finally {
-    await workerPool?.terminate();
+    for (const pool of workerPools) {
+      await pool?.terminate().catch(() => undefined);
+    }
   }
 
   // Sequential fallback chunks.
+  let astCache = createASTCache(1);
   //
   // U6: wrap the fallback loop and the finalize/enrich steps in a try/finally
   // so cleanup still runs on a mid-fallback throw. The `finally` guarantees:
@@ -1056,6 +1103,7 @@ export async function runChunkedParseAndResolve(
   importCtx.index = EMPTY_INDEX;
   importCtx.normalizedFileList = [];
 
+  logger.warn(`[parse-impl return] allParsedFiles.length=${allParsedFiles.length}`);
   return {
     exportedTypeMap,
     allFetchCalls,
@@ -1068,7 +1116,7 @@ export async function runChunkedParseAndResolve(
     // Whether a worker pool was actually live for this run. False means the
     // sequential fallback handled every chunk (either due to `skipWorkers`,
     // the file-count/byte thresholds, or a pool-creation failure).
-    usedWorkerPool: workerPool !== undefined,
+    usedWorkerPool: workerPools.length > 0,
     // Surface the persistent scope cache so downstream phases
     // (scope-resolution) can skip re-parsing files that the
     // sequential path already parsed. Survives chunk boundaries; the

@@ -188,6 +188,24 @@ export interface ResolutionContext {
     tierMiss: number;
   };
   clear(): void;
+  /** Serialize the resolution context and its model to plain JSON-safe objects. */
+  snapshot(): {
+    importMap: [string, string[]][];
+    packageMap: [string, string[]][];
+    namedImportMap: [string, [string, NamedImportBinding][]][];
+    moduleAliasMap: [string, [string, string][]][];
+    model: ReturnType<MutableSemanticModel['snapshot']>;
+    stats: {
+      cacheHits: number;
+      cacheMisses: number;
+      tierSameFile: number;
+      tierImportScoped: number;
+      tierGlobal: number;
+      tierMiss: number;
+    };
+  };
+  /** Restore the resolution context and its model from a {@link snapshot} result. */
+  restore(data: ReturnType<ResolutionContext['snapshot']>): void;
 }
 
 export const createResolutionContext = (): ResolutionContext => {
@@ -440,6 +458,51 @@ export const createResolutionContext = (): ResolutionContext => {
     tierMiss = 0;
   };
 
+  const snapshot = () => ({
+    importMap: [...importMap.entries()].map(([k, v]) => [k, [...v.values()]] as [string, string[]]),
+    packageMap: [...packageMap.entries()].map(
+      ([k, v]) => [k, [...v.values()]] as [string, string[]],
+    ),
+    namedImportMap: [...namedImportMap.entries()].map(
+      ([k, v]) => [k, [...v.entries()]] as [string, [string, NamedImportBinding][]],
+    ),
+    moduleAliasMap: [...moduleAliasMap.entries()].map(
+      ([k, v]) => [k, [...v.entries()]] as [string, [string, string][]],
+    ),
+    model: model.snapshot(),
+    stats: {
+      cacheHits,
+      cacheMisses,
+      tierSameFile,
+      tierImportScoped,
+      tierGlobal,
+      tierMiss,
+    },
+  });
+
+  const restore = (data: ReturnType<typeof snapshot>) => {
+    clear();
+    for (const [k, arr] of data.importMap) {
+      importMap.set(k, new Set(arr));
+    }
+    for (const [k, arr] of data.packageMap) {
+      packageMap.set(k, new Set(arr));
+    }
+    for (const [k, entries] of data.namedImportMap) {
+      namedImportMap.set(k, new Map(entries));
+    }
+    for (const [k, entries] of data.moduleAliasMap) {
+      moduleAliasMap.set(k, new Map(entries));
+    }
+    model.restore(data.model);
+    cacheHits = data.stats.cacheHits;
+    cacheMisses = data.stats.cacheMisses;
+    tierSameFile = data.stats.tierSameFile;
+    tierImportScoped = data.stats.tierImportScoped;
+    tierGlobal = data.stats.tierGlobal;
+    tierMiss = data.stats.tierMiss;
+  };
+
   return {
     resolve,
     model,
@@ -451,5 +514,7 @@ export const createResolutionContext = (): ResolutionContext => {
     clearCache,
     getStats,
     clear,
+    snapshot,
+    restore,
   };
 };

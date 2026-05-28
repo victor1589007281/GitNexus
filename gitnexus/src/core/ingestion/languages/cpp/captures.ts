@@ -32,6 +32,17 @@ export function emitCppScopeCaptures(
     });
   }
 
+  // Short-circuit completely unparseable files. tree-sitter-cpp returns an
+  // ERROR root when the file cannot be parsed (common in macro-heavy database
+  // code). Running the scope query on an ERROR tree produces thousands of
+  // spurious matches and then fails in extractScope with "no Module scope".
+  // Returning [] lets extractScope create a synthetic module scope, but that
+  // ParsedFile has no useful content. We short-circuit even earlier to avoid
+  // the wasted query + post-processing time.
+  if (tree.rootNode.type === 'ERROR') {
+    return [];
+  }
+
   const rawMatches = getCppScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
 

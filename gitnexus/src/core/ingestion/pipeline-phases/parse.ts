@@ -19,7 +19,7 @@
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
 import type { StructureOutput } from './structure.js';
-import type { BindingAccumulator } from '../binding-accumulator.js';
+import { BindingAccumulator } from '../binding-accumulator.js';
 import type { ParsedFile } from 'gitnexus-shared';
 import type {
   ExtractedFetchCall,
@@ -28,8 +28,9 @@ import type {
   ExtractedToolDef,
   ExtractedORMQuery,
 } from '../workers/parse-worker.js';
-import type { createResolutionContext } from '../model/resolution-context.js';
+import { createResolutionContext } from '../model/resolution-context.js';
 import { runChunkedParseAndResolve } from './parse-impl.js';
+import { createASTCache } from '../ast-cache.js';
 import type { ASTCache } from '../ast-cache.js';
 
 export interface ParseOutput {
@@ -97,6 +98,22 @@ export interface ParseOutput {
   readonly parsedFiles: readonly ParsedFile[];
 }
 
+interface ParseOutputSnapshot {
+  exportedTypeMap: [string, [string, string][]][];
+  allFetchCalls: ExtractedFetchCall[];
+  allExtractedRoutes: ExtractedRoute[];
+  allDecoratorRoutes: ExtractedDecoratorRoute[];
+  allToolDefs: ExtractedToolDef[];
+  allORMQueries: ExtractedORMQuery[];
+  bindingAccumulator: ReturnType<BindingAccumulator['toJSON']>;
+  resolutionContext: ReturnType<ReturnType<typeof createResolutionContext>['snapshot']>;
+  allPaths: string[];
+  allPathSet: string[];
+  totalFiles: number;
+  usedWorkerPool: boolean;
+  parsedFiles: ParsedFile[];
+}
+
 export const parsePhase: PipelinePhase<ParseOutput> = {
   name: 'parse',
   deps: ['structure', 'markdown', 'cobol'],
@@ -126,6 +143,54 @@ export const parsePhase: PipelinePhase<ParseOutput> = {
       allPaths,
       allPathSet,
       totalFiles,
+    };
+  },
+
+  serializeOutput(output: ParseOutput): unknown {
+    const exportedTypeMap: [string, [string, string][]][] = [];
+    for (const [fp, map] of output.exportedTypeMap) {
+      exportedTypeMap.push([fp, [...map.entries()]]);
+    }
+    return {
+      exportedTypeMap,
+      allFetchCalls: output.allFetchCalls,
+      allExtractedRoutes: output.allExtractedRoutes,
+      allDecoratorRoutes: output.allDecoratorRoutes,
+      allToolDefs: output.allToolDefs,
+      allORMQueries: output.allORMQueries,
+      bindingAccumulator: output.bindingAccumulator.toJSON(),
+      resolutionContext: output.resolutionContext.snapshot(),
+      allPaths: output.allPaths,
+      allPathSet: [...output.allPathSet],
+      totalFiles: output.totalFiles,
+      usedWorkerPool: output.usedWorkerPool,
+      parsedFiles: output.parsedFiles,
+    };
+  },
+
+  deserializeOutput(serialized: unknown): ParseOutput {
+    const data = serialized as ParseOutputSnapshot;
+    const exportedTypeMap = new Map<string, Map<string, string>>();
+    for (const [fp, entries] of data.exportedTypeMap) {
+      exportedTypeMap.set(fp, new Map(entries));
+    }
+    const resolutionContext = createResolutionContext();
+    resolutionContext.restore(data.resolutionContext);
+    return {
+      exportedTypeMap,
+      allFetchCalls: data.allFetchCalls,
+      allExtractedRoutes: data.allExtractedRoutes,
+      allDecoratorRoutes: data.allDecoratorRoutes,
+      allToolDefs: data.allToolDefs,
+      allORMQueries: data.allORMQueries,
+      bindingAccumulator: BindingAccumulator.fromJSON(data.bindingAccumulator),
+      resolutionContext,
+      allPaths: data.allPaths,
+      allPathSet: new Set(data.allPathSet),
+      totalFiles: data.totalFiles,
+      usedWorkerPool: data.usedWorkerPool,
+      scopeTreeCache: createASTCache(),
+      parsedFiles: data.parsedFiles,
     };
   },
 };

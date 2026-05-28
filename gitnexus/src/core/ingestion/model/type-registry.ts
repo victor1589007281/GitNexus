@@ -45,6 +45,12 @@ export interface TypeRegistry {
    * enums/typedefs/etc. that the caller's `acceptedKinds` includes.
    */
   lookupAllByOwner(ownerNodeId: string, simpleName: string): readonly SymbolDefinition[];
+
+  /**
+   * Export a serializable snapshot of the owner-keyed nested-type index.
+   * Keys are `${ownerNodeId}\x00${simpleName}`; values are the definition array.
+   */
+  snapshotByOwner(): Array<[string, readonly SymbolDefinition[]]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -60,6 +66,15 @@ export interface MutableTypeRegistry extends TypeRegistry {
   registerByOwner(ownerNodeId: string, simpleName: string, def: SymbolDefinition): void;
   /** Clear all entries. */
   clear(): void;
+  /** Serialize all indexes to plain arrays. */
+  snapshot(): {
+    classByName: [string, SymbolDefinition[]][];
+    classByQualifiedName: [string, SymbolDefinition[]][];
+    implByName: [string, SymbolDefinition[]][];
+    nestedByOwner: [string, SymbolDefinition[]][];
+  };
+  /** Restore indexes from a {@link snapshot} result. */
+  restore(data: ReturnType<MutableTypeRegistry['snapshot']>): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -89,6 +104,10 @@ export const createTypeRegistry = (): MutableTypeRegistry => {
     simpleName: string,
   ): readonly SymbolDefinition[] => {
     return nestedByOwner.get(`${ownerNodeId}\0${simpleName}`) ?? EMPTY;
+  };
+
+  const snapshotByOwner = (): Array<[string, readonly SymbolDefinition[]]> => {
+    return Array.from(nestedByOwner.entries());
   };
 
   const registerClass = (name: string, qualifiedName: string, def: SymbolDefinition): void => {
@@ -137,14 +156,35 @@ export const createTypeRegistry = (): MutableTypeRegistry => {
     nestedByOwner.clear();
   };
 
+  const snapshot = () => ({
+    classByName: [...classByName.entries()],
+    classByQualifiedName: [...classByQualifiedName.entries()],
+    implByName: [...implByName.entries()],
+    nestedByOwner: [...nestedByOwner.entries()],
+  });
+
+  const restore = (data: ReturnType<typeof snapshot>) => {
+    classByName.clear();
+    classByQualifiedName.clear();
+    implByName.clear();
+    nestedByOwner.clear();
+    for (const [k, v] of data.classByName) classByName.set(k, v);
+    for (const [k, v] of data.classByQualifiedName) classByQualifiedName.set(k, v);
+    for (const [k, v] of data.implByName) implByName.set(k, v);
+    for (const [k, v] of data.nestedByOwner) nestedByOwner.set(k, v);
+  };
+
   return {
     lookupClassByName,
     lookupClassByQualifiedName,
     lookupImplByName,
     lookupAllByOwner,
+    snapshotByOwner,
     registerClass,
     registerImpl,
     registerByOwner,
     clear,
+    snapshot,
+    restore,
   };
 };

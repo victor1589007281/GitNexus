@@ -37,7 +37,7 @@
  * resolved to a wrong target.
  */
 
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -96,8 +96,13 @@ function resolveClassBindingForName(
   scopeId: string,
   rawClassName: string,
   scopes: ScopeResolutionIndexes,
+  findClassBindingInScopeFn: (
+    scopeId: string,
+    name: string,
+    scopes: ScopeResolutionIndexes,
+  ) => SymbolDefinition | undefined = findClassBindingInScope,
 ): SymbolDefinition | undefined {
-  const direct = findClassBindingInScope(scopeId, rawClassName, scopes);
+  const direct = findClassBindingInScopeFn(scopeId, rawClassName, scopes);
   if (direct !== undefined) return direct;
 
   if (!rawClassName.includes('<')) return undefined;
@@ -111,7 +116,7 @@ function resolveClassBindingForName(
     // default to [] before checking `.length`.
     const qnameIds = scopes.qualifiedNames.get(baseName) ?? [];
     if (qnameIds.length === 0) {
-      return findClassBindingInScope(scopeId, baseName, scopes);
+      return findClassBindingInScopeFn(scopeId, baseName, scopes);
     }
     const matches: SymbolDefinition[] = [];
     for (const id of qnameIds) {
@@ -132,7 +137,7 @@ function resolveClassBindingForName(
     // safety in non-ODR or mixed-language edge cases.
   }
 
-  return findClassBindingInScope(scopeId, baseName, scopes);
+  return findClassBindingInScopeFn(scopeId, baseName, scopes);
 }
 
 export function emitReceiverBoundCalls(
@@ -162,6 +167,106 @@ export function emitReceiverBoundCalls(
     hoistTypeBindingsToModule,
   };
 
+  // Caches for graph-id resolution — these are hot-path calls inside
+  // tight edge-emission loops. Sharing them across the pass avoids
+  // redundant string-key construction and Map lookups.
+  const callerCache = new Map<string, string | undefined>();
+  const defCache = new Map<string, string | undefined>();
+
+  // Scope-lookup memoization: the same (scopeId, name) pair is queried
+  // many times across different sites in the same file. Caching avoids
+  // repeated scope-chain walks which are O(depth) each.
+  const classBindingCache = new Map<string, SymbolDefinition | null>();
+  const typeBindingCache = new Map<string, TypeRef | null>();
+  const valueBindingCache = new Map<string, SymbolDefinition | null>();
+  const enclosingClassCache = new Map<string, SymbolDefinition | null>();
+
+  const cachedFindClassBinding = (scopeId: string, name: string): SymbolDefinition | undefined => {
+    const key = `${scopeId}\0${name}`;
+    if (classBindingCache.has(key)) return classBindingCache.get(key)! ?? undefined;
+    const result = findClassBindingInScope(scopeId, name, scopes);
+    classBindingCache.set(key, result ?? null);
+    return result;
+  };
+  const cachedFindTypeBinding = (scopeId: string, name: string): TypeRef | undefined => {
+    const key = `${scopeId}\0${name}`;
+    if (typeBindingCache.has(key)) return typeBindingCache.get(key)! ?? undefined;
+    const result = findReceiverTypeBinding(scopeId, name, scopes);
+    typeBindingCache.set(key, result ?? null);
+    return result;
+  };
+  const cachedFindValueBinding = (scopeId: string, name: string): SymbolDefinition | undefined => {
+    const key = `${scopeId}\0${name}`;
+    if (valueBindingCache.has(key)) return valueBindingCache.get(key)! ?? undefined;
+    const result = findValueBindingInScope(scopeId, name, scopes);
+    valueBindingCache.set(key, result ?? null);
+    return result;
+  };
+  const cachedFindEnclosingClass = (scopeId: string): SymbolDefinition | undefined => {
+    if (enclosingClassCache.has(scopeId)) return enclosingClassCache.get(scopeId)! ?? undefined;
+    const result = findEnclosingClassDef(scopeId, scopes);
+    enclosingClassCache.set(scopeId, result ?? null);
+    return result;
+  };
+
+  const emit = (
+    _graph: KnowledgeGraph,
+    _scopes: ScopeResolutionIndexes,
+    _nodeLookup: GraphNodeLookup,
+    site: {
+      readonly inScope: string;
+      readonly atRange: { readonly startLine: number; readonly startCol: number };
+      readonly kind: string;
+    },
+    targetDef: SymbolDefinition,
+    reason: string,
+    _seen: Set<string>,
+    confidence?: number,
+    collapseByCallerTarget?: boolean,
+  ): boolean =>
+    tryEmitEdge(
+      graph,
+      scopes,
+      nodeLookup,
+      site,
+      targetDef,
+      reason,
+      seen,
+      confidence ?? 0.85,
+      collapseByCallerTarget ?? false,
+      callerCache,
+      defCache,
+    );
+
+  const emitExplicit = (
+    _graph: KnowledgeGraph,
+    _scopes: ScopeResolutionIndexes,
+    _nodeLookup: GraphNodeLookup,
+    site: {
+      readonly inScope: string;
+      readonly atRange: { readonly startLine: number; readonly startCol: number };
+      readonly kind: string;
+    },
+    targetGraphId: string,
+    reason: string,
+    _seen: Set<string>,
+    confidence?: number,
+    collapseByCallerTarget?: boolean,
+  ): boolean =>
+    tryEmitEdgeWithExplicitTargetId(
+      graph,
+      scopes,
+      nodeLookup,
+      site,
+      targetGraphId,
+      reason,
+      seen,
+      confidence ?? 0.85,
+      collapseByCallerTarget ?? false,
+      callerCache,
+      defCache,
+    );
+
   // Build an interface → implementors map from IMPLEMENTS edges.
   // Maps Interface graph-id → list of implementor class scope-def-ids.
   // We translate graph-ids back to scope-resolution DefIds via
@@ -171,7 +276,7 @@ export function emitReceiverBoundCalls(
   for (const parsed of parsedFiles) {
     for (const def of parsed.localDefs) {
       if (def.type !== 'Class' && def.type !== 'Interface') continue;
-      const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup);
+      const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup, defCache);
       if (graphId !== undefined) graphIdToClassDef.set(graphId, def);
     }
   }
@@ -207,7 +312,7 @@ export function emitReceiverBoundCalls(
       const implMember = findOwnedMember(implDef.nodeId, memberName, model);
       if (implMember === undefined) continue;
       if (implMember.nodeId === primaryMemberDef.nodeId) continue;
-      const ok = tryEmitEdge(
+      const ok = emit(
         graph,
         scopes,
         nodeLookup,
@@ -243,7 +348,7 @@ export function emitReceiverBoundCalls(
           ? provider.isSuperReceiverInContext(receiverName, site.inScope, scopes)
           : provider.isSuperReceiver(receiverName);
       if (isSuper) {
-        const enclosingClass = findEnclosingClassDef(site.inScope, scopes);
+        const enclosingClass = cachedFindEnclosingClass(site.inScope);
         if (enclosingClass !== undefined) {
           // For super-receiver dispatch (`parent::`, `base.`, `super()`),
           // walk the inheritance-only ancestor chain when the language
@@ -277,7 +382,7 @@ export function emitReceiverBoundCalls(
             // superclass via its `import`/`from … import …` binding.
             // Closing that gap requires realigning the legacy tier
             // classifier and is tracked separately.
-            const ok = tryEmitEdge(
+            const ok = emit(
               graph,
               scopes,
               nodeLookup,
@@ -309,7 +414,7 @@ export function emitReceiverBoundCalls(
           compoundOpts,
         );
         if (currentClass !== undefined) {
-          const chain = [currentClass.nodeId, ...scopes.methodDispatch.mroFor(currentClass.nodeId)];
+          const chain = scopes.methodDispatch.mroWithSelf(currentClass.nodeId);
           let memberDef: SymbolDefinition | undefined;
           // Static-only filter (#1756 / U3): same shape as Case 4's
           // chain walk (skip-and-walk-on) but without overload
@@ -335,7 +440,7 @@ export function emitReceiverBoundCalls(
             break;
           }
           if (memberDef !== undefined) {
-            const ok = tryEmitEdge(
+            const ok = emit(
               graph,
               scopes,
               nodeLookup,
@@ -373,12 +478,9 @@ export function emitReceiverBoundCalls(
       // AND `isStaticOnly`, the chain-walk below MUST adopt the
       // skip-and-walk-on filter pattern used by Cases 0, 3b, and 4.
       if (provider.resolveThisViaEnclosingClass === true && receiverName === 'this') {
-        const enclosingClass = findEnclosingClassDef(site.inScope, scopes);
+        const enclosingClass = cachedFindEnclosingClass(site.inScope);
         if (enclosingClass !== undefined) {
-          const chain = [
-            enclosingClass.nodeId,
-            ...scopes.methodDispatch.mroFor(enclosingClass.nodeId),
-          ];
+          const chain = scopes.methodDispatch.mroWithSelf(enclosingClass.nodeId);
           let memberDef: SymbolDefinition | undefined;
           let ambiguous = false;
           let hiddenByName = false;
@@ -443,7 +545,7 @@ export function emitReceiverBoundCalls(
                   ? 'import-resolved'
                   : 'global';
             const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-            const ok = tryEmitEdge(
+            const ok = emit(
               graph,
               scopes,
               nodeLookup,
@@ -468,7 +570,7 @@ export function emitReceiverBoundCalls(
         for (const targetFile of targetFiles) {
           const memberDef = findExportedDef(targetFile, memberName, index);
           if (memberDef !== undefined) {
-            const ok = tryEmitEdge(
+            const ok = emit(
               graph,
               scopes,
               nodeLookup,
@@ -518,7 +620,7 @@ export function emitReceiverBoundCalls(
           continue;
         }
         if (memberDef !== undefined) {
-          const ok = tryEmitEdge(
+          const ok = emit(
             graph,
             scopes,
             nodeLookup,
@@ -536,9 +638,9 @@ export function emitReceiverBoundCalls(
       }
 
       // ── Case 2: class-name receiver ──────────────────────────────
-      const classDef = findClassBindingInScope(site.inScope, receiverName, scopes);
+      const classDef = cachedFindClassBinding(site.inScope, receiverName);
       if (classDef !== undefined) {
-        const chain = [classDef.nodeId, ...scopes.methodDispatch.mroFor(classDef.nodeId)];
+        const chain = scopes.methodDispatch.mroWithSelf(classDef.nodeId);
         let memberDef: SymbolDefinition | undefined;
         for (const ownerId of chain) {
           memberDef = findOwnedMember(ownerId, memberName, model);
@@ -566,7 +668,7 @@ export function emitReceiverBoundCalls(
                 ? 'import-resolved'
                 : 'global';
           const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-          const ok = tryEmitEdge(
+          const ok = emit(
             graph,
             scopes,
             nodeLookup,
@@ -584,7 +686,7 @@ export function emitReceiverBoundCalls(
       }
 
       // ── Case 3: dotted typeBinding (`u: models.User`) ────────────
-      const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes);
+      const typeRef = cachedFindTypeBinding(site.inScope, receiverName);
       if (typeRef !== undefined && typeRef.rawName.includes('.')) {
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
         const className = classNameParts.join('.');
@@ -596,7 +698,7 @@ export function emitReceiverBoundCalls(
             if (classDef3 !== undefined) {
               const memberDef = findOwnedMember(classDef3.nodeId, memberName, model);
               if (memberDef !== undefined) {
-                const ok = tryEmitEdge(
+                const ok = emit(
                   graph,
                   scopes,
                   nodeLookup,
@@ -645,7 +747,7 @@ export function emitReceiverBoundCalls(
           );
         }
         if (ownerDef !== undefined) {
-          const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
+          const chain = scopes.methodDispatch.mroWithSelf(ownerDef.nodeId);
           let memberDef: SymbolDefinition | undefined;
           // Static-only filter (#1756 / U3): mirrors Case 0's chain
           // walk — `findOwnedMember` without overload narrowing. When
@@ -665,7 +767,7 @@ export function emitReceiverBoundCalls(
             break;
           }
           if (memberDef !== undefined) {
-            const ok = tryEmitEdge(
+            const ok = emit(
               graph,
               scopes,
               nodeLookup,
@@ -689,7 +791,12 @@ export function emitReceiverBoundCalls(
 
       // ── Case 4: simple typeBinding (`u: U`) ──────────────────────
       if (typeRef !== undefined && !typeRef.rawName.includes('.')) {
-        let ownerDef = resolveClassBindingForName(site.inScope, typeRef.rawName, scopes);
+        let ownerDef = resolveClassBindingForName(
+          site.inScope,
+          typeRef.rawName,
+          scopes,
+          cachedFindClassBinding,
+        );
         // `findClassBindingInScope(..., typeRef.rawName)` only works when
         // rawName is itself a class symbol reachable through scope bindings.
         // For languages with namespace-style imports (Go), imported types
@@ -715,7 +822,7 @@ export function emitReceiverBoundCalls(
           );
         }
         if (ownerDef !== undefined) {
-          const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
+          const chain = scopes.methodDispatch.mroWithSelf(ownerDef.nodeId);
           let memberDef: SymbolDefinition | undefined;
           let ambiguous = false;
           let ambiguousOwnerId: string | undefined;
@@ -804,7 +911,7 @@ export function emitReceiverBoundCalls(
                   ? 'import-resolved'
                   : 'global';
             const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-            const ok = tryEmitEdge(
+            const ok = emit(
               graph,
               scopes,
               nodeLookup,
@@ -851,7 +958,7 @@ export function emitReceiverBoundCalls(
       // `tryEmitEdgeWithExplicitTargetId` instead, passing `picked.nodeId`
       // directly — same dedup-key shape, collapse-flag honoring, and
       // caller resolution as `tryEmitEdge`.
-      const valueDef = findValueBindingInScope(site.inScope, receiverName, scopes);
+      const valueDef = cachedFindValueBinding(site.inScope, receiverName);
       if (valueDef !== undefined) {
         const ownerGraphId =
           resolveDefGraphId(valueDef.filePath, valueDef, nodeLookup) ?? valueDef.nodeId;
@@ -890,7 +997,7 @@ export function emitReceiverBoundCalls(
                 ? 'import-resolved'
                 : 'global';
           const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
-          const ok = tryEmitEdgeWithExplicitTargetId(
+          const ok = emitExplicit(
             graph,
             scopes,
             nodeLookup,

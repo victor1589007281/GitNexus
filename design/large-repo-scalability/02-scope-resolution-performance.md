@@ -1,5 +1,21 @@
 # 设计：scopeResolution 阶段性能优化
 
+## 实现状态
+
+> Updated: 2026-05-27 | **Status: 已完成**
+
+| 方案 | 状态 | 说明 |
+|------|------|------|
+| Lookup 结果记忆化 | ✅ 已实现 | `resolve-references.ts` 使用 `LookupResultCache`（96-bit BigInt 复合键，FNV-1a 哈希）+ 命中率统计 |
+| MRO 预计算缓存（Set 化） | ✅ 已实现 | `src/core/ingestion/scope-resolution/mro-cache.ts`：`MroCache` 将 MRO 数组转为 `Set<DefId>`，`isAncestor()` O(1) |
+| Worker 并行解析引用 | ✅ 已实现 | `resolve-references.ts` 内联 `resolveReferenceSitesParallel()`，100K 站点阈值，greedy balanced partition |
+| scope-resolution-worker.ts | ✅ 已实现 | `workers/scope-resolution-worker.ts` 完整 Worker 线程实现，含本地 Lookup 缓存 |
+| Async setImmediate 让步 | ✅ 已实现 | `utils/yield-control.ts`；`emit-references.ts` 每 50K 边沿 yield；`run.ts` extract 每 100 文件 yield |
+| 流式边沿发射（10K 批次） | ✅ 已实现 | `emit-references.ts` 改为 async，10K 批次 buffer + 50K yield；`emitReferencesToGraph()` 返回 `Promise<EmitStats>` |
+| 子阶段进度报告 | ✅ 已实现 | `scope-resolution/pipeline/run.ts` 内 `PhaseMetricsCollector` 追踪 4 子阶段（extract/finalize/resolve/emit）+ syncLog |
+
+---
+
 ## 问题
 
 `scopeResolution` 阶段在 21K C++ 文件上表现出**极端 CPU 耗时**与**零进度可见性**：

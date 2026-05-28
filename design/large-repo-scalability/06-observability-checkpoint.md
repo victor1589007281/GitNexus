@@ -1,5 +1,26 @@
 # 设计：流水线可观测性与断点续传（Checkpoint）
 
+## 实现状态
+
+> Updated: 2026-05-27 | **Status: 已完成**
+
+| 方案 | 状态 | 说明 |
+|------|------|------|
+| **阶段级 CheckpointStore** | ✅ 已实现 | `src/storage/checkpoint-store.ts` 完整实现：原子写入、指纹校验、Map/Set 序列化、自动清除失效 checkpoint |
+| `serializeOutput`/`deserializeOutput` 钩子 | ✅ 已实现 | `PipelinePhase` 接口已扩展可选钩子；`parse.ts` 已实现完整序列化/反序列化 |
+| Runner checkpoint 集成 | ✅ 已实现 | `runner.ts` 在阶段循环前 `load()` 恢复，阶段完成后 `savePhase()` 持久化 |
+| 指纹系统（commit + schema version + options） | ✅ 已实现 | `CHECKPOINT_SCHEMA_VERSION` + commit + skip flags + workerPoolSize 参与指纹计算 |
+| **细粒度 checkpoint：crossFile 批次级** | ✅ 已实现 | `src/core/ingestion/checkpoint/cross-file-checkpoint.ts` + `FileEdgeSink` 增量刷盘；每批次完成后写 `.progress.json`，崩溃后只重跑剩余批次 |
+| **细粒度 checkpoint：parse 文件级** | ✅ 已实现 | `src/core/ingestion/checkpoint/parse-checkpoint.ts`；每 100 文件刷盘，基于 path+content SHA256 去重 |
+| **细粒度 checkpoint：scopeResolution 子阶段/引用站点级** | ✅ 已实现 | `src/core/ingestion/checkpoint/resolve-checkpoint.ts`；子阶段级（extract/finalize/resolve/emit）+ 每 100K 站点 flush |
+| 流式增量输出（crossFile/parse/scopeResolution） | ✅ 已实现 | `FileEdgeSink.appendBatch()` 已落地；emit-references.ts 已改为 async 10K 批量写入 + yieldControl |
+| `PhaseMetricsCollector` | ✅ 已实现 | `src/core/ingestion/observability/phase-metrics.ts`；子阶段明细、内存峰值（2s 采样）、吞吐量 |
+| `PhaseHealthMonitor` | ✅ 已实现 | `src/core/ingestion/observability/health-monitor.ts`；5s 心跳 + 超时检测 |
+| `PipelineTracer` + `trace.jsonl` | ✅ 已实现 | `src/core/ingestion/observability/pipeline-trace.ts`；JSON Lines 格式，span 嵌套、标签、日志 |
+| `index-report.json` | ✅ 已实现 | `runPipelineFromRepo()` 阶段完成后写入 `.gitnexus/index-report.json` |
+
+---
+
 ## 问题
 
 当前流水线是**全有或全无**的：任何阶段崩溃或进程被终止，都必须从头开始重新索引。对于需要 40+ 分钟的大型仓库，这意味着：

@@ -37,8 +37,26 @@ export interface MethodRegistry {
 }
 
 export function buildMethodRegistry(ctx: RegistryContext): MethodRegistry {
+  // Reuse the default params object for the overwhelmingly common case
+  // where no per-call options are provided. This avoids allocating a new
+  // object on every lookup in hot paths.
+  const defaultParams: CoreLookupParams = {
+    acceptedKinds: METHOD_KINDS,
+    useReceiverTypeBinding: true,
+    ownerScopedContributor: null,
+  };
+
   return {
     lookup(name: string, scope: ScopeId, options: MethodLookupOptions = {}) {
+      const hasOptions =
+        options.callsite !== undefined ||
+        options.explicitReceiver !== undefined ||
+        options.ownerScopedContributor !== undefined;
+
+      if (!hasOptions) {
+        return lookupCore(name, scope, defaultParams, ctx);
+      }
+
       const params: CoreLookupParams = {
         acceptedKinds: METHOD_KINDS,
         useReceiverTypeBinding: true,

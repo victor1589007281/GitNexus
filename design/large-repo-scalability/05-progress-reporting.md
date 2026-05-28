@@ -1,5 +1,23 @@
 # 设计：同步阶段的进度报告与可观测性
 
+## 实现状态
+
+> Updated: 2026-05-27 | **Status: 已完成**
+
+| 方案 | 状态 | 说明 |
+|------|------|------|
+| `yieldControl()` 通用工具 | ✅ 已实现 | `core/ingestion/utils/yield-control.ts` 存在，含 `yieldEvery(n)` |
+| scopeResolution 异步让步 | ✅ 已实现 | `resolve-references.ts` extract（每100文件）+ resolve（每50K站点）+ `emit-references.ts`（每50K边沿）均 `await yieldControl()` |
+| crossFile 进度报告 | ✅ 已实现 | `cross-file.ts` 每25文件报告一次 `onProgress`；`cross-file-impl.ts` 每 `PROGRESS_INTERVAL` 文件报告 |
+| 同步日志记录器 (`syncLog`) | ✅ 已实现 | `src/core/ingestion/utils/sync-logger.ts`：`fs.writeSync` 绕过事件循环，支持同步阶段实时落盘 |
+| `PhaseMetricsCollector` | ✅ 已实现 | `src/core/ingestion/observability/phase-metrics.ts`：子阶段起止、内存峰值（2s 采样）、吞吐量、错误记录 |
+| `PhaseHealthMonitor` | ✅ 已实现 | `src/core/ingestion/observability/health-monitor.ts`：5s 心跳间隔，超时检测，生成 `PhaseHealthTimeout` |
+| `PipelineTracer` | ✅ 已实现 | `src/core/ingestion/observability/pipeline-trace.ts`：分布式追踪风格 span，输出 `trace.jsonl` |
+| `index-report.json` | ✅ 已实现 | `runPipelineFromRepo()` 阶段完成后写入 `.gitnexus/index-report.json` |
+| 子阶段耗时统计 | ✅ 已实现 | `scope-resolution/pipeline/run.ts` 内 `PhaseMetricsCollector` 追踪 4 子阶段（extract/finalize/resolve/emit）+ syncLog |
+
+---
+
 ## 问题
 
 多个流水线阶段（`scopeResolution`、`communities`、`crossFile`）执行长时间运行的同步计算，阻塞 JavaScript 事件循环。这导致三个严重问题：

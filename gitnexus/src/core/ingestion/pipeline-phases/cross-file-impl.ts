@@ -30,6 +30,14 @@ import { isDev } from '../utils/env.js';
 import type Parser from 'tree-sitter';
 
 import { logger } from '../../logger.js';
+import { yieldControl } from '../utils/yield-control.js';
+import { syncLog } from '../utils/sync-logger.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { CompactEdgeGraphProxy } from '../graph/compact-edge-graph-proxy.js';
+import { FileEdgeSink } from '../graph/file-edge-sink.js';
+import { CrossFileCheckpointManager } from '../checkpoint/cross-file-checkpoint.js';
+
 /** Max AST trees to keep in LRU cache for cross-file binding propagation. */
 const AST_CACHE_CAP = 50;
 
@@ -63,6 +71,11 @@ export async function runCrossFileBindingPropagation(
   for (const [fp, exports] of parseExportedTypeMap) {
     exportedTypeMap.set(fp, new Map(exports));
   }
+
+  // Buffer cross-file edges in compact form to avoid millions of transient
+  // JS-object relationships.  Read operations still hit the real graph so
+  // processCalls can query nodes added by earlier pipeline phases.
+  const proxy = new CompactEdgeGraphProxy(graph);
 
   const { levels, cycleCount } = topologicalLevelSort(ctx.importMap);
 
@@ -102,6 +115,28 @@ export async function runCrossFileBindingPropagation(
     return 0;
   }
 
+  // ── Fine-grained level-level checkpoint ─────────────────────────────────
+  const checkpointDir = path.join(repoPath, '.gitnexus', 'checkpoints');
+  const cpManager = new CrossFileCheckpointManager(checkpointDir);
+  let completedLevelIdx = -1;
+
+  const levelCheckpoint = await cpManager.loadLevelCheckpoint();
+  if (levelCheckpoint) {
+    completedLevelIdx = levelCheckpoint.completedLevelIdx;
+    // Restore exportedTypeMap from checkpoint so downstream levels see
+    // the accumulated bindings from already-completed levels.
+    exportedTypeMap.clear();
+    for (const [fp, exports] of levelCheckpoint.exportedTypeMap) {
+      exportedTypeMap.set(fp, new Map(exports));
+    }
+    if (isDev) {
+      logger.info(
+        `⏩ crossFile level-level checkpoint: resuming after level ${completedLevelIdx}, ${exportedTypeMap.size} files in restored type map`,
+      );
+    }
+    syncLog('crossFile', `Resumed from level-level checkpoint after level ${completedLevelIdx}`);
+  }
+
   // Intentionally reports `phase: 'parsing'` rather than a separate
   // 'crossFile' phase: cross-file re-resolution is logically a continuation of
   // the parsing/resolution work and is bucketed under "parsing" in any
@@ -116,6 +151,31 @@ export async function runCrossFileBindingPropagation(
     message: `Cross-file type propagation (${filesWithGaps}+ files)...`,
     stats: { filesProcessed: totalFiles, totalFiles, nodesCreated: graph.nodeCount },
   });
+  syncLog(
+    'crossFile',
+    `Starting cross-file binding propagation: ${filesWithGaps}+ candidate files, ${levels.length} topological levels`,
+  );
+
+  // Spill compact edge batches to disk so memory peak depends on batch size
+  // rather than total edge count.  Batches are replayed to the real graph
+  // after all levels finish.  Created lazily so tests that never produce
+  // edges don't need a writable repo path.  On resume, recover the existing
+  // sink so already-completed levels' edges are preserved.
+  let sink: FileEdgeSink | undefined;
+  if (levelCheckpoint?.edgeSinkPath) {
+    try {
+      sink = cpManager.recoverEdgeSink(levelCheckpoint.edgeSinkPath);
+    } catch {
+      // Recovery failed — start a fresh sink.
+    }
+  }
+  const getSink = async (): Promise<FileEdgeSink> => {
+    if (sink) return sink;
+    const tmpDir = path.join(repoPath, '.gitnexus', 'tmp');
+    await fs.mkdir(tmpDir, { recursive: true });
+    sink = new FileEdgeSink(tmpDir);
+    return sink;
+  };
 
   let crossFileResolved = 0;
   const crossFileStart = Date.now();
@@ -151,7 +211,11 @@ export async function runCrossFileBindingPropagation(
   /** Emit a progress event every PROGRESS_INTERVAL files so the UI stays alive. */
   const PROGRESS_INTERVAL = 25;
 
-  for (const level of levels) {
+  for (let levelIdx = 0; levelIdx < levels.length; levelIdx++) {
+    const level = levels[levelIdx]!;
+
+    // Skip levels already completed according to the checkpoint.
+    if (levelIdx <= completedLevelIdx) continue;
     const levelCandidates: {
       filePath: string;
       seeded: Map<string, string>;
@@ -219,7 +283,7 @@ export async function runCrossFileBindingPropagation(
       }
 
       await processCalls(
-        graph,
+        proxy,
         reFile,
         astCache,
         ctx,
@@ -245,6 +309,9 @@ export async function runCrossFileBindingPropagation(
           message: `Cross-file type propagation (${crossFileResolved}/${cappedTotal} files)...`,
           stats: { filesProcessed: crossFileResolved, totalFiles, nodesCreated: graph.nodeCount },
         });
+        // Yield to event loop so progress callbacks and health-monitor
+        // heartbeats can fire during long cross-file runs.
+        await yieldControl();
       }
     }
 
@@ -253,9 +320,64 @@ export async function runCrossFileBindingPropagation(
         logger.info(`⚠️ Cross-file re-resolution capped at ${MAX_CROSS_FILE_REPROCESS} files`);
       break;
     }
+
+    // Save level-level checkpoint after this level completes.
+    try {
+      await cpManager.saveLevelCheckpoint(levelIdx, exportedTypeMap, sink?.sinkPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.warn(`crossFile checkpoint save failed: ${msg}`);
+    }
+
+    // Spill compact edges accumulated during this level to disk.
+    const batchData = proxy.takeStore();
+    if (batchData.store.edgeCount > 0) {
+      await (
+        await getSink()
+      ).appendBatch({
+        sourceIds: batchData.store.sourceIds,
+        targetIds: batchData.store.targetIds,
+        edgeKinds: batchData.store.edgeKinds,
+        metadata: batchData.store.metadata,
+        nodePool: batchData.store.nodePool.toArray(),
+        reasonPool: batchData.reasonPool,
+        reasonIds: batchData.reasonIds,
+      });
+    }
+  }
+
+  // Drain any remaining buffered edges (e.g. when we broke early from the cap).
+  const remainingBatch = proxy.takeStore();
+  if (remainingBatch.store.edgeCount > 0) {
+    await (
+      await getSink()
+    ).appendBatch({
+      sourceIds: remainingBatch.store.sourceIds,
+      targetIds: remainingBatch.store.targetIds,
+      edgeKinds: remainingBatch.store.edgeKinds,
+      metadata: remainingBatch.store.metadata,
+      nodePool: remainingBatch.store.nodePool.toArray(),
+      reasonPool: remainingBatch.reasonPool,
+      reasonIds: remainingBatch.reasonIds,
+    });
+  }
+
+  // Replay all spilled edge batches into the real graph.
+  if (sink) {
+    for await (const batch of sink.readAll()) {
+      proxy.replayBatch(batch);
+    }
+    await sink.close();
   }
 
   astCache.clear();
+
+  // Clear checkpoint on successful completion.
+  try {
+    await cpManager.clearLevelCheckpoint();
+  } catch {
+    // Ignore missing file.
+  }
 
   if (isDev) {
     const elapsed = Date.now() - crossFileStart;
@@ -266,6 +388,10 @@ export async function runCrossFileBindingPropagation(
         ` in ${elapsed}ms (${reResolutionPct}% of total ingestion time so far)`,
     );
   }
+  syncLog(
+    'crossFile',
+    `Completed cross-file binding propagation: ${crossFileResolved} files re-processed in ${Date.now() - crossFileStart}ms`,
+  );
 
   return crossFileResolved;
 }

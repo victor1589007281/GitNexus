@@ -39,6 +39,7 @@ import { SCOPE_RESOLVERS } from './registry.js';
 import { isDev, isSemanticModelValidatorEnabled } from '../../utils/env.js';
 import type { ResolutionOutcome } from '../resolution-outcome.js';
 
+import path from 'node:path';
 import { logger } from '../../../logger.js';
 export interface ScopeResolutionOutput {
   /** True when at least one language ran. */
@@ -115,6 +116,9 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
     for (const pf of workerParsedFiles) {
       preExtractedByPath.set(pf.filePath, pf);
     }
+    logger.warn(
+      `[scope-resolution phase] workerParsedFiles.length=${workerParsedFiles.length} preExtractedByPath.size=${preExtractedByPath.size}`,
+    );
 
     let totalFiles = 0;
     let totalImports = 0;
@@ -153,7 +157,11 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
           ? await provider.loadResolutionConfig(ctx.repoPath)
           : undefined;
 
-      const stats = runScopeResolution(
+      const checkpointDir = ctx.checkpointStore
+        ? path.join(ctx.repoPath, '.gitnexus', 'checkpoints', `scope-resolution-${lang}`)
+        : undefined;
+
+      const stats = await runScopeResolution(
         {
           graph: ctx.graph,
           model,
@@ -169,6 +177,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
               logger.warn(`[scope-resolution:${lang}] ${msg}`);
             }
           },
+          checkpointDir,
         },
         provider,
       );

@@ -127,6 +127,13 @@ export interface RegistryContext {
    */
   readonly methodDispatch?: MethodDispatchIndex;
   readonly providers: RegistryProviders;
+  /**
+   * Optional cache for `lookupReceiverType` results keyed by
+   * `${startScope}\x00${receiverName}`. Populated by callers that perform
+   * many lookups against the same immutable scope tree (e.g. bulk reference
+   * resolution). Missing cache is safe — falls back to scope-tree walk.
+   */
+  readonly receiverTypeCache?: Map<string, DefId | undefined>;
 }
 
 // ─── Per-kind default `acceptedKinds` sets ─────────────────────────────────

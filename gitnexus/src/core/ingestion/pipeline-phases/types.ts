@@ -17,6 +17,7 @@
 import type { KnowledgeGraph } from '../../graph/types.js';
 import type { PipelineProgress } from 'gitnexus-shared';
 import type { PipelineOptions } from '../pipeline.js';
+import type { CheckpointStore } from '../../../storage/checkpoint-store.js';
 
 // ── Shared context ─────────────────────────────────────────────────────────
 
@@ -32,6 +33,8 @@ export interface PipelineContext {
   readonly options?: PipelineOptions;
   /** Pipeline start timestamp (for elapsed-time logging). */
   readonly pipelineStart: number;
+  /** Checkpoint store for phase-level resume. Undefined when checkpointing is disabled. */
+  readonly checkpointStore?: CheckpointStore;
 }
 
 // ── Phase result wrapper ───────────────────────────────────────────────────
@@ -72,6 +75,20 @@ export interface PipelinePhase<TOutput = unknown> {
    * @returns      The phase's typed output
    */
   execute(ctx: PipelineContext, deps: ReadonlyMap<string, PhaseResult<unknown>>): Promise<TOutput>;
+
+  /**
+   * Optional: serialize this phase's output to a JSON-safe plain object.
+   * Called by the checkpoint store after the phase completes.
+   * When absent, the runner uses JSON.stringify with mapReplacer directly.
+   */
+  serializeOutput?(output: TOutput): unknown;
+
+  /**
+   * Optional: reconstruct this phase's output from its serialized form.
+   * Called by the checkpoint store when resuming a pipeline run.
+   * Must be provided if {@link serializeOutput} is provided.
+   */
+  deserializeOutput?(serialized: unknown): TOutput;
 }
 
 /**
@@ -96,6 +113,24 @@ export function getPhaseOutput<T>(
   const result = deps.get(phaseName);
   if (!result) {
     throw new Error(`Phase '${phaseName}' not found in resolved dependencies`);
+  }
+  return result.output as T;
+}
+
+/**
+ * Optional variant of {@link getPhaseOutput}.
+ *
+ * Returns `undefined` when the phase is missing instead of throwing.
+ * Use this for defensive result extraction when a phase may have been
+ * skipped (e.g. via `skipGraphPhases` or `skipScopeResolution`).
+ */
+export function getPhaseOutputOptional<T>(
+  deps: ReadonlyMap<string, PhaseResult<unknown>>,
+  phaseName: string,
+): T | undefined {
+  const result = deps.get(phaseName);
+  if (!result) {
+    return undefined;
   }
   return result.output as T;
 }

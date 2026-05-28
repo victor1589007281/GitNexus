@@ -8,31 +8,24 @@
  * helping agents navigate the codebase by functional area rather than file structure.
  */
 
-// NOTE: The Leiden algorithm source is vendored from graphology's repo
-// (src/communities-leiden) because it was never published to npm.
-// We use createRequire to load the CommonJS vendored files in ESM context.
 import Graph from 'graphology';
 import type { AbstractGraph, Attributes } from 'graphology-types';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
+import fs from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import type { NodeLabel } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
+import {
+  serializeGraphCompact,
+  buildCompactWorkerMessage,
+} from './community/compact-graph-serializer.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-// Navigate to package root (works from both src/ and dist/)
-const leidenPath = resolve(__dirname, '..', '..', '..', 'vendor', 'leiden', 'index.cjs');
-const _require = createRequire(import.meta.url);
+
 /** Graphology Graph instance type (AbstractGraph from graphology-types avoids CJS/ESM interop namespace issue) */
 type GraphInstance = AbstractGraph<Attributes, Attributes, Attributes>;
-
-const leiden: LeidenModule = _require(leidenPath);
-
-/** Vendored Leiden algorithm module shape */
-interface LeidenModule {
-  detailed: (graph: GraphInstance, options: Record<string, unknown>) => LeidenDetailedResult;
-}
 
 /** Result returned by leiden.detailed() */
 interface LeidenDetailedResult {
@@ -42,22 +35,112 @@ interface LeidenDetailedResult {
 }
 
 /**
- * Deterministic PRNG (mulberry32) seed for the vendored Leiden algorithm.
- * Vendored Leiden defaults `rng: Math.random`, which makes community
- * assignment non-deterministic across runs. Passing a seeded RNG gives us
- * reproducible community/modularity output, which is required for the
- * incremental-indexing equivalence test (incremental ≡ full rebuild).
+ * Resolve the community worker script URL.
+ * Tries the compiled .js path first; falls back to dist/ when running
+ * from src/ under vitest/tsx.
  */
-const LEIDEN_SEED = 0xc0de;
-function createSeededRng(seed: number): () => number {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+function getCommunityWorkerUrl(): URL {
+  const jsUrl = new URL('./workers/community-worker.js', import.meta.url);
+  if (fs.existsSync(fileURLToPath(jsUrl))) {
+    return jsUrl;
+  }
+  const distWorker = resolve(
+    fileURLToPath(new URL('.', import.meta.url)),
+    '..',
+    '..',
+    '..',
+    '..',
+    'dist',
+    'core',
+    'ingestion',
+    'workers',
+    'community-worker.js',
+  );
+  if (fs.existsSync(distWorker)) {
+    return pathToFileURL(distWorker);
+  }
+  return jsUrl; // Will fail with a clear error from the Worker constructor
 }
+
+/**
+ * Run Leiden algorithm in a dedicated worker thread so that
+ * `worker.terminate()` can forcibly abort a pathological/hung computation.
+ */
+function runLeidenInWorker(
+  graph: GraphInstance,
+  options: { resolution: number; maxIterations: number; rngSeed: number },
+  timeoutMs: number,
+): Promise<LeidenDetailedResult> {
+  return new Promise((resolve, reject) => {
+    const workerUrl = getCommunityWorkerUrl();
+    const worker = new Worker(workerUrl);
+
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      worker.terminate().catch(() => undefined);
+      reject(new Error('Leiden timeout'));
+    }, timeoutMs);
+
+    worker.on('message', (result: LeidenDetailedResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      worker.terminate().catch(() => undefined);
+      resolve(result);
+    });
+
+    worker.on('error', (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      worker.terminate().catch(() => undefined);
+      reject(err);
+    });
+
+    worker.on('exit', (code: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(new Error(`Community worker exited with code ${code}`));
+    });
+
+    // Use compact binary serialization for large graphs to reduce
+    // structured-clone overhead and memory pressure.
+    const COMPACT_THRESHOLD_EDGES = 50_000;
+    if (graph.size >= COMPACT_THRESHOLD_EDGES) {
+      const compact = serializeGraphCompact(graph);
+      const { message, transferList } = buildCompactWorkerMessage(compact, {
+        resolution: options.resolution,
+        maxIterations: options.maxIterations,
+        rngSeed: options.rngSeed,
+      });
+      worker.postMessage(message, transferList);
+    } else {
+      const nodes: Array<{ id: string; attributes: Record<string, unknown> }> = [];
+      graph.forEachNode((id, attributes) => {
+        nodes.push({ id, attributes });
+      });
+      const edges: Array<{ source: string; target: string }> = [];
+      graph.forEachEdge((_edge, _attributes, source, target) => {
+        edges.push({ source, target });
+      });
+      worker.postMessage({
+        nodes,
+        edges,
+        options: {
+          resolution: options.resolution,
+          maxIterations: options.maxIterations,
+          rngSeed: options.rngSeed,
+        },
+      });
+    }
+  });
+}
+
+/** Deterministic seed for the vendored Leiden algorithm. */
+const LEIDEN_SEED = 0xc0de;
 
 // ============================================================================
 // TYPES
@@ -163,18 +246,15 @@ export const processCommunities = async (
   const LEIDEN_TIMEOUT_MS = 60_000;
   let details: LeidenDetailedResult;
   try {
-    details = await Promise.race([
-      Promise.resolve(
-        leiden.detailed(graph, {
-          resolution: isLarge ? 2.0 : 1.0,
-          maxIterations: isLarge ? 3 : 0,
-          rng: createSeededRng(LEIDEN_SEED),
-        }),
-      ),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Leiden timeout')), LEIDEN_TIMEOUT_MS),
-      ),
-    ]);
+    details = await runLeidenInWorker(
+      graph,
+      {
+        resolution: isLarge ? 2.0 : 1.0,
+        maxIterations: isLarge ? 3 : 0,
+        rngSeed: LEIDEN_SEED,
+      },
+      LEIDEN_TIMEOUT_MS,
+    );
   } catch (e: any) {
     if (e.message === 'Leiden timeout') {
       onProgress?.('Community detection timed out, using fallback...', 60);

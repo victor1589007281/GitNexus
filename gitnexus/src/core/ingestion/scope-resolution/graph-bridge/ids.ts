@@ -73,6 +73,7 @@ function isCallerAnchorLabel(label: NodeLabel): boolean {
 export function resolveDefGraphId(
   filePath: string,
   def: {
+    nodeId?: string;
     qualifiedName?: string;
     type?: NodeLabel;
     parameterTypes?: readonly string[];
@@ -80,7 +81,14 @@ export function resolveDefGraphId(
     templateConstraints?: unknown;
   },
   nodeLookup: GraphNodeLookup,
+  cache?: Map<string, string | undefined>,
 ): string | undefined {
+  if (cache !== undefined && def.nodeId !== undefined) {
+    const cached = cache.get(def.nodeId);
+    if (cached !== undefined || cache.has(def.nodeId)) {
+      return cached;
+    }
+  }
   const qn = def.qualifiedName;
   if (qn === undefined || qn.length === 0) return undefined;
   if (def.type !== undefined) {
@@ -131,7 +139,11 @@ export function resolveDefGraphId(
     if (qualifiedHit !== undefined) return qualifiedHit;
   }
   const simpleName = qn.lastIndexOf('.') === -1 ? qn : qn.slice(qn.lastIndexOf('.') + 1);
-  return nodeLookup.get(simpleKey(filePath, simpleName));
+  const result = nodeLookup.get(simpleKey(filePath, simpleName));
+  if (cache !== undefined && def.nodeId !== undefined) {
+    cache.set(def.nodeId, result);
+  }
+  return result;
 }
 
 /** Derive the simple (unqualified) name of a def from its `qualifiedName`. */
@@ -157,12 +169,24 @@ export function resolveCallerGraphId(
   startScope: ScopeId,
   scopes: ScopeResolutionIndexes,
   nodeLookup: GraphNodeLookup,
+  cache?: Map<ScopeId, string | undefined>,
+  defCache?: Map<string, string | undefined>,
 ): string | undefined {
+  if (cache !== undefined) {
+    const cached = cache.get(startScope);
+    if (cached !== undefined || cache.has(startScope)) {
+      return cached;
+    }
+  }
+
   let current: ScopeId | null = startScope;
   const visited = new Set<ScopeId>();
   let lastFilePath: string | undefined;
   while (current !== null) {
-    if (visited.has(current)) return undefined;
+    if (visited.has(current)) {
+      if (cache !== undefined) cache.set(startScope, undefined);
+      return undefined;
+    }
     visited.add(current);
     const scope = scopes.scopeTree.getScope(current);
     if (scope === undefined) break;
@@ -175,19 +199,28 @@ export function resolveCallerGraphId(
       (d) => d.type === 'Function' || d.type === 'Method' || d.type === 'Constructor',
     );
     if (fnDef !== undefined) {
-      const id = resolveDefGraphId(scope.filePath, fnDef, nodeLookup);
-      if (id !== undefined) return id;
+      const id = resolveDefGraphId(scope.filePath, fnDef, nodeLookup, defCache);
+      if (id !== undefined) {
+        if (cache !== undefined) cache.set(startScope, id);
+        return id;
+      }
     }
     const classDef = scope.ownedDefs.find((d) => isCallerAnchorLabel(d.type));
     if (classDef !== undefined) {
-      const id = resolveDefGraphId(scope.filePath, classDef, nodeLookup);
-      if (id !== undefined) return id;
+      const id = resolveDefGraphId(scope.filePath, classDef, nodeLookup, defCache);
+      if (id !== undefined) {
+        if (cache !== undefined) cache.set(startScope, id);
+        return id;
+      }
     }
     current = scope.parent;
   }
   // Module-level calls — fall back to the File node for the scope's filePath.
   if (lastFilePath !== undefined) {
-    return generateId('File', lastFilePath);
+    const result = generateId('File', lastFilePath);
+    if (cache !== undefined) cache.set(startScope, result);
+    return result;
   }
+  if (cache !== undefined) cache.set(startScope, undefined);
   return undefined;
 }

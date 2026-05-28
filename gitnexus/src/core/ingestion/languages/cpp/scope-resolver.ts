@@ -28,6 +28,7 @@ import {
 } from './two-phase-lookup.js';
 import { populateCppAssociatedNamespaces, clearCppAdlState, pickCppAdlCandidates } from './adl.js';
 import {
+  buildCppNamespaceIndex,
   clearCppInlineNamespaces,
   populateCppInlineNamespaceScopes,
   resolveCppQualifiedNamespaceMember,
@@ -119,6 +120,7 @@ export const cppScopeResolver: ScopeResolver = {
   // Derived in derived.h) are reachable in the workspace index.
   populateWorkspaceOwners: (parsedFiles: readonly ParsedFile[]) => {
     populateCppDependentBases(parsedFiles);
+    buildCppNamespaceIndex(parsedFiles);
   },
 
   // Simple `isSuperReceiver` returns false for C++. Real super
@@ -130,6 +132,13 @@ export const cppScopeResolver: ScopeResolver = {
   isSuperReceiver: () => false,
 
   isSuperReceiverInContext: (text, callerScope, scopes) => {
+    // Fast-path: C++ super calls always use `::` qualification
+    // (`Base::method()`, `outer::Base::method()`). If the receiver text
+    // lacks `::` entirely, it cannot be a super call. This avoids an
+    // expensive scope-chain walk + MRO lookup for the vast majority of
+    // receiver-bound sites (e.g. `obj.method()` where `obj` is a variable).
+    if (!text.includes('::')) return false;
+
     // The receiver text comes from the LHS of `::` in `qualified_identifier`
     // (e.g., for `Base<T>::method()`, text is `Base<T>`). Strip template
     // arguments (V1: name-only matching, generics ignored) and any leading

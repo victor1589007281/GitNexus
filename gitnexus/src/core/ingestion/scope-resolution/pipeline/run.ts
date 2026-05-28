@@ -47,6 +47,13 @@ import { buildWorkspaceResolutionIndex } from '../workspace-index.js';
 import type { ResolutionOutcome, ResolutionOutcomeRecorder } from '../resolution-outcome.js';
 
 import { logger } from '../../../logger.js';
+import { yieldControl } from '../../utils/yield-control.js';
+import { syncLog } from '../../utils/sync-logger.js';
+import { PhaseMetricsCollector } from '../../observability/phase-metrics.js';
+import {
+  ResolveCheckpointManager,
+  type ResolveSubPhase,
+} from '../../checkpoint/resolve-checkpoint.js';
 
 /**
  * Resolve inheritance reference sites early and pre-emit their EXTENDS edges
@@ -167,6 +174,13 @@ interface RunScopeResolutionInput {
    * intentionally suppress an edge; the graph remains unchanged.
    */
   readonly recordResolutionOutcome?: ResolutionOutcomeRecorder;
+  /**
+   * Optional checkpoint directory for sub-stage resume. When provided,
+   * `runScopeResolution` persists sub-phase progress (extract → finalize
+   * → resolve → emit) so a crash mid-phase can resume from the last
+   * completed sub-phase instead of restarting from scratch.
+   */
+  readonly checkpointDir?: string;
 }
 
 interface RunScopeResolutionStats {
@@ -179,10 +193,14 @@ interface RunScopeResolutionStats {
   readonly resolutionOutcomes: readonly ResolutionOutcome[];
 }
 
-export function runScopeResolution(
+export async function runScopeResolution(
   input: RunScopeResolutionInput,
   provider: ScopeResolver,
-): RunScopeResolutionStats {
+): Promise<
+  RunScopeResolutionStats & {
+    metrics?: import('../../observability/phase-metrics.js').PhaseMetrics;
+  }
+> {
   const { graph, files } = input;
   const onWarn = input.onWarn ?? (() => {});
   const resolutionOutcomes: ResolutionOutcome[] = [];
@@ -192,6 +210,11 @@ export function runScopeResolution(
   };
   const PROF = process.env.PROF_SCOPE_RESOLUTION === '1';
   const tStart = PROF ? process.hrtime.bigint() : 0n;
+  const metrics = new PhaseMetricsCollector('scopeResolution');
+  const checkpointManager =
+    input.checkpointDir !== undefined
+      ? new ResolveCheckpointManager(input.checkpointDir)
+      : undefined;
   let fileContents: Map<string, string> | undefined;
   const getFileContents = (): Map<string, string> => {
     if (fileContents === undefined) {
@@ -201,13 +224,25 @@ export function runScopeResolution(
     return fileContents;
   };
 
+  const checkpointSubPhase = async (
+    subPhase: ResolveSubPhase,
+    totalSites: number,
+  ): Promise<void> => {
+    if (checkpointManager === undefined) return;
+    await checkpointManager.onSubPhaseComplete(subPhase, totalSites);
+  };
+
   // ── Phase 1: extract each file → ParsedFile ────────────────────────────
+  metrics.startSubPhase('extractParsedFile');
+  syncLog('scopeResolution', 'Starting extractParsedFile');
   const parsedFiles: ParsedFile[] = [];
   let filesSkipped = 0;
   const treeCache = input.treeCache;
   const preExtracted = input.preExtractedParsedFiles;
   let preExtractedHits = 0;
+  let fileIndex = 0;
   for (const file of files) {
+    fileIndex++;
     let parsed: ParsedFile | undefined;
     // Fast path: a worker (during the parse phase) already produced a
     // ParsedFile for this file via `extractParsedFile`. Reuse it
@@ -232,11 +267,19 @@ export function runScopeResolution(
     }
     provider.populateOwners(parsed);
     parsedFiles.push(parsed);
+
+    // Yield every 100 files so the event loop stays responsive.
+    if (fileIndex % 100 === 0) {
+      await yieldControl();
+    }
   }
+  metrics.endSubPhase(parsedFiles.length);
+  syncLog('scopeResolution', `extractParsedFile complete: ${parsedFiles.length} files`);
   if (PROF && preExtracted !== undefined) {
     logger.warn(`[scope-resolution prof] pre-extracted hits: ${preExtractedHits}/${files.length}`);
   }
   provider.populateWorkspaceOwners?.(parsedFiles, { fileContents: getFileContents() });
+  await checkpointSubPhase('extract', parsedFiles.length);
 
   // Reconcile scope-resolution's ownership view into the SemanticModel.
   // See `reconcile-ownership.ts` for the full rationale (Contract
@@ -253,6 +296,10 @@ export function runScopeResolution(
   const readonlyModel: SemanticModel = input.model;
 
   if (parsedFiles.length === 0) {
+    const finalMetrics = metrics.finalize();
+    if (checkpointManager !== undefined) {
+      await checkpointManager.clear();
+    }
     return {
       filesProcessed: 0,
       filesSkipped,
@@ -261,12 +308,15 @@ export function runScopeResolution(
       referenceEdgesEmitted: 0,
       referenceSkipped: 0,
       resolutionOutcomes,
+      metrics: finalMetrics,
     };
   }
 
   const tExtract = PROF ? process.hrtime.bigint() : 0n;
 
   // ── Phase 2: finalize → ScopeResolutionIndexes ─────────────────────────
+  metrics.startSubPhase('finalizeScopeModel');
+  syncLog('scopeResolution', 'Starting finalizeScopeModel');
   const allFilePaths = new Set(parsedFiles.map((f) => f.filePath));
   const nodeLookup = buildGraphNodeLookup(graph);
 
@@ -348,20 +398,36 @@ export function runScopeResolution(
   // default CLI runs; enabled by NODE_ENV=development or
   // VALIDATE_SEMANTIC_MODEL=1.
   validateBindingsImmutability(indexes, onWarn);
+  metrics.endSubPhase(indexes.referenceSites.length);
+  await checkpointSubPhase('finalize', indexes.referenceSites.length);
+  syncLog(
+    'scopeResolution',
+    `finalizeScopeModel complete: ${indexes.referenceSites.length} reference sites`,
+  );
 
   // ── Phase 3: resolve references via Registry.lookup ────────────────────
+  metrics.startSubPhase('resolveReferenceSites');
+  syncLog('scopeResolution', 'Starting resolveReferenceSites');
   const registryProviders: RegistryProviders = {
     arityCompatibility: provider.arityCompatibility,
   };
-  const { referenceIndex, stats: resolveStats } = resolveReferenceSites({
+  const { referenceIndex, stats: resolveStats } = await resolveReferenceSites({
     scopes: indexes,
     providers: registryProviders,
     ownedMembersByOwner: (ownerDefId, memberName) =>
       lookupOwnedMembersByOwner(readonlyModel, ownerDefId, memberName),
   });
   const tResolve = PROF ? process.hrtime.bigint() : 0n;
+  metrics.endSubPhase(resolveStats.sitesProcessed);
+  await checkpointSubPhase('resolve', resolveStats.sitesProcessed);
+  syncLog(
+    'scopeResolution',
+    `resolveReferenceSites complete: ${resolveStats.sitesProcessed} sites, ${resolveStats.referencesEmitted} refs, ${resolveStats.unresolved} unresolved`,
+  );
 
   // ── Phase 4: emit graph edges (LOAD-BEARING ORDER — see I1) ────────────
+  metrics.startSubPhase('emitEdges');
+  syncLog('scopeResolution', 'Starting emitEdges');
   const handledSites = new Set<string>(preEmittedInheritanceSites);
   const receiverExtras = emitReceiverBoundCalls(
     graph,
@@ -419,6 +485,13 @@ export function runScopeResolution(
     indexes.scopeTree,
     provider.importEdgeReason,
   );
+  const totalEmitted = emitted + receiverExtras + unresolvedReceiverExtras + freeCallExtras;
+  metrics.endSubPhase(totalEmitted);
+  await checkpointSubPhase('emit', totalEmitted);
+  syncLog(
+    'scopeResolution',
+    `emitEdges complete: ${totalEmitted} reference edges + ${importsEmitted} imports`,
+  );
 
   if (PROF) {
     const tEnd = process.hrtime.bigint();
@@ -434,13 +507,21 @@ export function runScopeResolution(
     );
   }
 
+  const finalMetrics = metrics.finalize();
+
+  // Clear checkpoint on successful completion.
+  if (checkpointManager !== undefined) {
+    await checkpointManager.clear();
+  }
+
   return {
     filesProcessed: parsedFiles.length,
     filesSkipped,
     importsEmitted,
     resolve: resolveStats,
-    referenceEdgesEmitted: emitted + receiverExtras + unresolvedReceiverExtras + freeCallExtras,
+    referenceEdgesEmitted: totalEmitted,
     referenceSkipped: skipped,
     resolutionOutcomes,
+    metrics: finalMetrics,
   };
 }

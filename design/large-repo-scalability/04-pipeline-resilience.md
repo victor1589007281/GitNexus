@@ -1,5 +1,19 @@
 # 设计：流水线配置一致性与弹性
 
+## 实现状态
+
+> Updated: 2026-05-27 | **Status: 已完成**
+
+| 方案 | 状态 | 说明 |
+|------|------|------|
+| 集中式 `PipelineConfig` | ✅ 已实现 | `src/core/ingestion/pipeline-config.ts`：`resolvePipelineConfig()` 统一解析 env var 与 options；`PHASE_TIMEOUTS`、`PHASE_CRITICALITY` 集中定义 |
+| 环境变量跳过一致性 Bug | ✅ 已修复 | `buildPhaseList()` 与 `runPipelineFromRepo()` 共用同一 `PipelineConfig` 对象；新增 `getPhaseOutputOptional()` 防御性返回 `undefined` |
+| 阶段超时强制执行 | ✅ 已实现 | `runner.ts` 内 `runPhaseWithTimeout()`：通用 Promise.race + setTimeout 框架，覆盖所有阶段 |
+| `PhaseHealthMonitor` | ✅ 已实现 | `src/core/ingestion/observability/health-monitor.ts`：5s 心跳间隔，超时抛 `PhaseHealthTimeout` |
+| 优雅降级（关键/非关键阶段） | ✅ 已实现 | `runner.ts` 内 `PHASE_CRITICALITY` 映射；非关键阶段（crossFile/scopeResolution/communities/processes）失败时返回空输出而非抛异常 |
+
+---
+
 ## 问题
 
 流水线支持通过环境变量跳过阶段（`GITNEXUS_SKIP_GRAPH_PHASES` 和 `GITNEXUS_SKIP_SCOPE_RESOLUTION`），但此配置未在整个流水线生命周期中一致应用：

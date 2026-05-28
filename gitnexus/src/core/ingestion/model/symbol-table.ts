@@ -233,13 +233,20 @@ export interface SymbolTableWriter extends SymbolTableReader {
  * reference so `cascadeClear` can reach `clear()`. Every other consumer
  * receives the narrower `SymbolTableWriter` facade on `model.symbols`.
  */
-interface InternalSymbolTable extends SymbolTableWriter {
+export interface InternalSymbolTable extends SymbolTableWriter {
   /**
    * Cleanup memory. Clears only the file and callable indexes owned here —
    * owner-scoped registries are cleared by their respective owners via
    * `model.clear()`.
    */
   clear: () => void;
+  /** Serialize the internal indexes to plain JSON-safe arrays. */
+  snapshot(): {
+    fileIndex: [string, [string, SymbolDefinition[]][]][];
+    callableByName: [string, SymbolDefinition[]][];
+  };
+  /** Restore internal indexes from a {@link snapshot} result. */
+  restore(data: ReturnType<InternalSymbolTable['snapshot']>): void;
 }
 
 export const createSymbolTable = (): InternalSymbolTable => {
@@ -358,6 +365,24 @@ export const createSymbolTable = (): InternalSymbolTable => {
     callableByName.clear();
   };
 
+  const snapshot = () => ({
+    fileIndex: [...fileIndex.entries()].map(
+      ([fp, map]) => [fp, [...map.entries()]] as [string, [string, SymbolDefinition[]][]],
+    ),
+    callableByName: [...callableByName.entries()],
+  });
+
+  const restore = (data: ReturnType<typeof snapshot>) => {
+    fileIndex.clear();
+    callableByName.clear();
+    for (const [fp, entries] of data.fileIndex) {
+      fileIndex.set(fp, new Map(entries));
+    }
+    for (const [name, defs] of data.callableByName) {
+      callableByName.set(name, defs);
+    }
+  };
+
   return {
     add,
     lookupExact,
@@ -367,5 +392,7 @@ export const createSymbolTable = (): InternalSymbolTable => {
     getFiles,
     getStats,
     clear,
+    snapshot,
+    restore,
   };
 };

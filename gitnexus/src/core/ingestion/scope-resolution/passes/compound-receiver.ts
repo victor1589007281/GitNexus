@@ -185,7 +185,7 @@ export function resolveCompoundReceiverClass(
     if (objClass === undefined) return undefined;
 
     let retType: TypeRef | undefined;
-    const ownerChain = [objClass.nodeId, ...scopes.methodDispatch.mroFor(objClass.nodeId)];
+    const ownerChain = scopes.methodDispatch.mroWithSelf(objClass.nodeId);
     for (const ownerId of ownerChain) {
       const cs = classScopeByDefId.get(ownerId);
       const candidate = cs?.typeBindings.get(methodName);

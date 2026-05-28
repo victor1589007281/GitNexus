@@ -27,8 +27,21 @@ export interface FieldRegistry {
 }
 
 export function buildFieldRegistry(ctx: RegistryContext): FieldRegistry {
+  const defaultParams: CoreLookupParams = {
+    acceptedKinds: FIELD_KINDS,
+    useReceiverTypeBinding: true,
+    ownerScopedContributor: null,
+  };
+
   return {
     lookup(name: string, scope: ScopeId, options: FieldLookupOptions = {}) {
+      const hasOptions =
+        options.explicitReceiver !== undefined || options.ownerScopedContributor !== undefined;
+
+      if (!hasOptions) {
+        return lookupCore(name, scope, defaultParams, ctx);
+      }
+
       const params: CoreLookupParams = {
         acceptedKinds: FIELD_KINDS,
         useReceiverTypeBinding: true,

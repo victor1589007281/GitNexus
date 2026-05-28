@@ -582,6 +582,10 @@ export interface AnalyzeOptions {
   walCheckpointThreshold?: string;
   /** Parse worker pool size; 0 disables workers (sequential fallback). */
   workers?: string;
+  /** Skip MRO, community detection, and process extraction for faster indexing of large repos. */
+  skipGraphPhases?: boolean;
+  /** Skip scope resolution (symbol binding, reference lookup, call-graph edges). */
+  skipScopeResolution?: boolean;
   embeddingThreads?: string;
   embeddingBatchSize?: string;
   embeddingSubBatchSize?: string;
@@ -964,6 +968,8 @@ const analyzeCommandImpl = async (inputPath?: string, options?: AnalyzeOptions):
         // GITNEXUS_WORKER_POOL_SIZE env mutation. `undefined` defers to the
         // env / auto-formula fallback inside the pipeline.
         workerPoolSize,
+        skipGraphPhases: options?.skipGraphPhases,
+        skipScopeResolution: options?.skipScopeResolution,
       },
       {
         onProgress: (_phase, percent, message) => {

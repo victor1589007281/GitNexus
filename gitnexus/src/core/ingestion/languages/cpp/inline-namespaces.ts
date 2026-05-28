@@ -27,7 +27,7 @@
  * declaration transparently.
  */
 
-import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import {
   isOverloadAmbiguousAfterNormalization,
@@ -43,6 +43,16 @@ interface RangeKey {
 
 const inlineNamespaceRangesByFile = new Map<string, Set<string>>();
 const inlineNamespaceScopeIds = new Set<ScopeId>();
+
+/** Pre-built index of namespace simple name → (file, scope) pairs.
+ *  Built once per pipeline in `buildCppNamespaceIndex` and consumed
+ *  by `resolveCppQualifiedNamespaceMember` so every receiver-bound
+ *  site doesn't re-scan all parsed files (O(N×M) → O(1) lookup).
+ *  Cleared via `clearCppInlineNamespaces`. */
+const namespaceScopesByName = new Map<
+  string,
+  { readonly parsed: ParsedFile; readonly scope: Scope }[]
+>();
 
 function rangeKey(r: RangeKey): string {
   return `${r.startLine}:${r.startCol}:${r.endLine}:${r.endCol}`;
@@ -64,6 +74,29 @@ export function markCppInlineNamespaceRange(filePath: string, range: RangeKey): 
 export function clearCppInlineNamespaces(): void {
   inlineNamespaceRangesByFile.clear();
   inlineNamespaceScopeIds.clear();
+  namespaceScopesByName.clear();
+}
+
+/** Build a once-per-pipeline index of namespace scopes by simple name.
+ *  Called from `cppScopeResolver.populateWorkspaceOwners` after all
+ *  files have had `populateOwners` applied. */
+export function buildCppNamespaceIndex(parsedFiles: readonly ParsedFile[]): void {
+  namespaceScopesByName.clear();
+  for (const parsed of parsedFiles) {
+    for (const scope of parsed.scopes) {
+      if (scope.kind !== 'Namespace') continue;
+      const nsDef = findNamespaceDefInScope(scope);
+      if (nsDef === undefined) continue;
+      const nsName = nsDef.qualifiedName?.split('.').pop() ?? nsDef.qualifiedName ?? '';
+      if (nsName.length === 0) continue;
+      let list = namespaceScopesByName.get(nsName);
+      if (list === undefined) {
+        list = [];
+        namespaceScopesByName.set(nsName, list);
+      }
+      list.push({ parsed, scope });
+    }
+  }
 }
 
 /** Resolve captured ranges to actual ScopeIds by matching scope ranges
@@ -105,28 +138,26 @@ export function isCppInlineNamespaceScope(scopeId: ScopeId): boolean {
 export function resolveCppQualifiedNamespaceMember(
   receiverName: string,
   memberName: string,
-  parsedFiles: readonly ParsedFile[],
+  _parsedFiles: readonly ParsedFile[],
   _scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | 'ambiguous' | undefined {
+  // Fast-path: if no namespace with this simple name exists anywhere in
+  // the workspace, skip the expensive transitive search.
+  const candidates = namespaceScopesByName.get(receiverName);
+  if (candidates === undefined || candidates.length === 0) return undefined;
+
   const allHits: SymbolDefinition[] = [];
   const seenNodeId = new Set<string>();
-  for (const parsed of parsedFiles) {
+  for (const { parsed, scope } of candidates) {
     const scopesById = new Map<ScopeId, (typeof parsed.scopes)[number]>();
     for (const sc of parsed.scopes) scopesById.set(sc.id, sc);
-    for (const scope of parsed.scopes) {
-      if (scope.kind !== 'Namespace') continue;
-      const nsDef = findNamespaceDefInScope(scope);
-      if (nsDef === undefined) continue;
-      const nsName = nsDef.qualifiedName?.split('.').pop() ?? nsDef.qualifiedName ?? '';
-      if (nsName !== receiverName) continue;
-      // Found a matching namespace scope in this file. Collect ALL
-      // members transitively through any inline-namespace children.
-      const hits = findMemberInNamespaceTransitive(scope, scopesById, memberName);
-      for (const hit of hits) {
-        if (seenNodeId.has(hit.nodeId)) continue;
-        seenNodeId.add(hit.nodeId);
-        allHits.push(hit);
-      }
+    // Found a matching namespace scope in this file. Collect ALL
+    // members transitively through any inline-namespace children.
+    const hits = findMemberInNamespaceTransitive(scope, scopesById, memberName);
+    for (const hit of hits) {
+      if (seenNodeId.has(hit.nodeId)) continue;
+      seenNodeId.add(hit.nodeId);
+      allHits.push(hit);
     }
   }
   if (allHits.length === 0) return undefined;

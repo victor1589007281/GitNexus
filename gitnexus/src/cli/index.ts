@@ -86,6 +86,17 @@ program
   .option('--embedding-batch-size <n>', 'Number of nodes per embedding batch')
   .option('--embedding-sub-batch-size <n>', 'Number of chunks per embedding model call')
   .option('--embedding-device <device>', 'Embedding device: auto, cpu, dml, cuda, or wasm')
+  .option(
+    '--skip-graph-phases',
+    'Skip MRO, community detection, and process extraction. ' +
+      'Useful for large repos where these phases are slow or memory-heavy.',
+  )
+  .option(
+    '--skip-scope-resolution',
+    'Skip scope resolution (symbol binding, reference lookup, call-graph edges). ' +
+      'Useful for very large repos where scope resolution is too slow. ' +
+      'Precision loss: no receiver-bound calls, no import resolution, no MRO.',
+  )
   .addHelpText('after', () => t('help.analyze.environment'))
   .action(createLazyAction(() => import('./analyze.js'), 'analyzeCommand'));
 

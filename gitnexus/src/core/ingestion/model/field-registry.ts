@@ -31,6 +31,12 @@ export interface FieldRegistry {
    * order. Returns `[]` on miss.
    */
   lookupAllByOwner(ownerNodeId: string, fieldName: string): readonly SymbolDefinition[];
+
+  /**
+   * Export a serializable snapshot of the owner-keyed index.
+   * Keys are `${ownerNodeId}\x00${fieldName}`; values are the definition array.
+   */
+  snapshotByOwner(): Array<[string, readonly SymbolDefinition[]]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -42,6 +48,10 @@ export interface MutableFieldRegistry extends FieldRegistry {
   register(ownerNodeId: string, fieldName: string, def: SymbolDefinition): void;
   /** Clear all entries. */
   clear(): void;
+  /** Serialize the index to a plain array. */
+  snapshot(): { fieldByOwner: [string, SymbolDefinition[]][] };
+  /** Restore the index from a {@link snapshot} result. */
+  restore(data: ReturnType<MutableFieldRegistry['snapshot']>): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -66,6 +76,10 @@ export const createFieldRegistry = (): MutableFieldRegistry => {
     return pool.length === 0 ? undefined : pool[0];
   };
 
+  const snapshotByOwner = (): Array<[string, readonly SymbolDefinition[]]> => {
+    return Array.from(fieldByOwner.entries());
+  };
+
   const register = (ownerNodeId: string, fieldName: string, def: SymbolDefinition): void => {
     const key = `${ownerNodeId}\0${fieldName}`;
     const existing = fieldByOwner.get(key);
@@ -80,5 +94,22 @@ export const createFieldRegistry = (): MutableFieldRegistry => {
     fieldByOwner.clear();
   };
 
-  return { lookupFieldByOwner, lookupAllByOwner, register, clear };
+  const snapshot = () => ({ fieldByOwner: [...fieldByOwner.entries()] });
+
+  const restore = (data: ReturnType<typeof snapshot>) => {
+    fieldByOwner.clear();
+    for (const [k, v] of data.fieldByOwner) {
+      fieldByOwner.set(k, v);
+    }
+  };
+
+  return {
+    lookupFieldByOwner,
+    lookupAllByOwner,
+    snapshotByOwner,
+    register,
+    clear,
+    snapshot,
+    restore,
+  };
 };

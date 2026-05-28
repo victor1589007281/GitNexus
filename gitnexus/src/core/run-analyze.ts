@@ -46,6 +46,7 @@ import {
 } from './incremental/subgraph-extract.js';
 import { shadowCandidatesFor } from './incremental/shadow-candidates.js';
 import { loadParseCache, saveParseCache, pruneCache } from '../storage/parse-cache.js';
+import { CheckpointStore, CHECKPOINT_SCHEMA_VERSION } from '../storage/checkpoint-store.js';
 import {
   getCurrentCommit,
   getRemoteUrl,
@@ -126,6 +127,18 @@ export interface AnalyzeOptions {
    * the count; `undefined` defers to the env / auto-formula fallback.
    */
   workerPoolSize?: number;
+  /**
+   * Skip MRO, community detection, and process extraction.
+   * Useful for large repos where these phases are too slow or memory-heavy.
+   * Also respects `GITNEXUS_SKIP_GRAPH_PHASES` env var.
+   */
+  skipGraphPhases?: boolean;
+  /**
+   * Skip scope resolution (symbol binding, reference lookup, call-graph edges).
+   * Useful for very large repos where scope resolution is too slow.
+   * Also respects `GITNEXUS_SKIP_SCOPE_RESOLUTION` env var.
+   */
+  skipScopeResolution?: boolean;
 }
 
 export interface AnalyzeResult {
@@ -445,6 +458,19 @@ export async function runFullAnalysis(
   // in-place (cache hits leave entries unchanged; misses add new ones).
   const parseCache = await loadParseCache(storagePath);
 
+  // ── Checkpoint store ──────────────────────────────────────────────
+  const fingerprint = JSON.stringify({
+    version: CHECKPOINT_SCHEMA_VERSION,
+    commit: currentCommit,
+    skipGraphPhases: options.skipGraphPhases,
+    skipScopeResolution: options.skipScopeResolution,
+    workerPoolSize: options.workerPoolSize,
+  });
+  const checkpointStore = new CheckpointStore(storagePath, fingerprint);
+  if (options.force) {
+    await checkpointStore.clear();
+  }
+
   // ── Phase 1: Full Pipeline (0–60%) ────────────────────────────────
   const pipelineResult = await runPipelineFromRepo(
     repoPath,
@@ -456,7 +482,13 @@ export async function runFullAnalysis(
         : p.message || phaseLabel;
       progress(p.phase, scaled, message);
     },
-    { parseCache, workerPoolSize: options.workerPoolSize },
+    {
+      parseCache,
+      workerPoolSize: options.workerPoolSize,
+      skipGraphPhases: options.skipGraphPhases,
+      skipScopeResolution: options.skipScopeResolution,
+      checkpointStore,
+    },
   );
 
   // ── Phase 2: LadybugDB (60–85%) ──────────────────────────────────
@@ -973,6 +1005,11 @@ export async function runFullAnalysis(
     } catch {
       // Best-effort — don't fail the entire analysis for context file issues
     }
+
+    // ── Clear checkpoints on success ─────────────────────────────────
+    // Completed runs don't need phase-level checkpoints; clear them so
+    // they don't accumulate on disk.
+    await checkpointStore.clear().catch(() => {});
 
     // ── Close LadybugDB ──────────────────────────────────────────────
     // Stop the manual checkpoint driver before closeLbug so its

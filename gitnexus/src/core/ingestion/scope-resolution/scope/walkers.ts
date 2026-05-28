@@ -130,10 +130,9 @@ export function findReceiverTypeBinding(
   scopes: ScopeResolutionIndexes,
 ): TypeRef | undefined {
   let currentId: ScopeId | null = startScope;
-  const visited = new Set<ScopeId>();
+  let depth = 0;
   while (currentId !== null) {
-    if (visited.has(currentId)) return undefined;
-    visited.add(currentId);
+    if (++depth > MAX_SCOPE_DEPTH) return undefined;
     const scope = scopes.scopeTree.getScope(currentId);
     if (scope === undefined) return undefined;
     const typeRef = scope.typeBindings.get(receiverName);
@@ -242,6 +241,8 @@ export function findValueBindingInScope(
  * scope graph terminate the walk (defensive — should not occur in
  * well-formed inputs).
  */
+const MAX_SCOPE_DEPTH = 1000;
+
 function walkScopeChain(
   startScope: ScopeId,
   name: string,
@@ -249,10 +250,9 @@ function walkScopeChain(
   predicate: (def: SymbolDefinition) => boolean,
 ): SymbolDefinition | undefined {
   let currentId: ScopeId | null = startScope;
-  const visited = new Set<ScopeId>();
+  let depth = 0;
   while (currentId !== null) {
-    if (visited.has(currentId)) return undefined;
-    visited.add(currentId);
+    if (++depth > MAX_SCOPE_DEPTH) return undefined;
     const scope = scopes.scopeTree.getScope(currentId);
     if (scope === undefined) return undefined;
 
@@ -307,10 +307,9 @@ export function findAllCallableBindingsInScope(
   scopes: ScopeResolutionIndexes,
 ): readonly SymbolDefinition[] {
   let currentId: ScopeId | null = startScope;
-  const visited = new Set<ScopeId>();
+  let depth = 0;
   while (currentId !== null) {
-    if (visited.has(currentId)) return [];
-    visited.add(currentId);
+    if (++depth > MAX_SCOPE_DEPTH) return [];
     const scope = scopes.scopeTree.getScope(currentId);
     if (scope === undefined) return [];
 
@@ -367,11 +366,10 @@ export function findCallableBindingsAndAdlBlocker(
   blockScopeDeclFound: boolean;
 } {
   let currentId: ScopeId | null = startScope;
-  const visited = new Set<ScopeId>();
+  let depth = 0;
   while (currentId !== null) {
-    if (visited.has(currentId))
+    if (++depth > MAX_SCOPE_DEPTH)
       return { callables: [], nonCallableFound: false, blockScopeDeclFound: false };
-    visited.add(currentId);
     const scope = scopes.scopeTree.getScope(currentId);
     if (scope === undefined)
       return { callables: [], nonCallableFound: false, blockScopeDeclFound: false };
@@ -504,10 +502,9 @@ export function findEnclosingClassDef(
   scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | undefined {
   let currentId: ScopeId | null = startScope;
-  const visited = new Set<ScopeId>();
+  let depth = 0;
   while (currentId !== null) {
-    if (visited.has(currentId)) return undefined;
-    visited.add(currentId);
+    if (++depth > MAX_SCOPE_DEPTH) return undefined;
     const scope = scopes.scopeTree.getScope(currentId);
     if (scope === undefined) return undefined;
     if (scope.kind === 'Class') {
@@ -538,10 +535,9 @@ export function findExportedDefByName(
   index: WorkspaceResolutionIndex,
 ): SymbolDefinition | undefined {
   let currentId: ScopeId | null = inScope;
-  const visited = new Set<ScopeId>();
+  let depth = 0;
   while (currentId !== null) {
-    if (visited.has(currentId)) break;
-    visited.add(currentId);
+    if (++depth > MAX_SCOPE_DEPTH) break;
     const scope = scopes.scopeTree.getScope(currentId);
     if (scope === undefined) break;
     const local = scope.bindings.get(name);

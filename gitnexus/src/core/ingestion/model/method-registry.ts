@@ -60,6 +60,12 @@ export interface MethodRegistry {
   lookupAllByOwner(ownerNodeId: string, methodName: string): readonly SymbolDefinition[];
 
   /**
+   * Export a serializable snapshot of the owner-keyed index.
+   * Keys are `${ownerNodeId}\x00${methodName}`; values are the overload array.
+   */
+  snapshotByOwner(): Array<[string, readonly SymbolDefinition[]]>;
+
+  /**
    * True iff at least one registered def has `type === 'Function'` — i.e.,
    * a Python/Rust/Kotlin class method emitted by the worker as
    * `Function + ownerId` rather than as a strict `Method` label. Such defs
@@ -85,6 +91,14 @@ export interface MutableMethodRegistry extends MethodRegistry {
   register(ownerNodeId: string, methodName: string, def: SymbolDefinition): void;
   /** Clear all entries. */
   clear(): void;
+  /** Serialize all indexes to plain arrays. */
+  snapshot(): {
+    methodByOwner: [string, SymbolDefinition[]][];
+    methodsByName: [string, SymbolDefinition[]][];
+    hasFunctionMethods: boolean;
+  };
+  /** Restore indexes from a {@link snapshot} result. */
+  restore(data: ReturnType<MutableMethodRegistry['snapshot']>): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +193,10 @@ export const createMethodRegistry = (): MutableMethodRegistry => {
     return methodByOwner.get(`${ownerNodeId}\0${methodName}`) ?? EMPTY;
   };
 
+  const snapshotByOwner = (): Array<[string, readonly SymbolDefinition[]]> => {
+    return Array.from(methodByOwner.entries());
+  };
+
   const register = (ownerNodeId: string, methodName: string, def: SymbolDefinition): void => {
     const key = `${ownerNodeId}\0${methodName}`;
     const existing = methodByOwner.get(key);
@@ -209,12 +227,29 @@ export const createMethodRegistry = (): MutableMethodRegistry => {
     hasFunctionMethodsFlag = false;
   };
 
+  const snapshot = () => ({
+    methodByOwner: [...methodByOwner.entries()],
+    methodsByName: [...methodsByName.entries()],
+    hasFunctionMethods: hasFunctionMethodsFlag,
+  });
+
+  const restore = (data: ReturnType<typeof snapshot>) => {
+    methodByOwner.clear();
+    methodsByName.clear();
+    for (const [k, v] of data.methodByOwner) methodByOwner.set(k, v);
+    for (const [k, v] of data.methodsByName) methodsByName.set(k, v);
+    hasFunctionMethodsFlag = data.hasFunctionMethods;
+  };
+
   return {
     lookupMethodByOwner,
     lookupMethodByName,
     lookupAllByOwner,
+    snapshotByOwner,
     register,
     clear,
+    snapshot,
+    restore,
     get hasFunctionMethods() {
       return hasFunctionMethodsFlag;
     },

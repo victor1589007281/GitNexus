@@ -69,9 +69,17 @@ export function tryEmitEdge(
   seen: Set<string>,
   confidence = 0.85,
   collapseByCallerTarget = false,
+  callerCache?: Map<ScopeId, string | undefined>,
+  defCache?: Map<string, string | undefined>,
 ): boolean {
-  const callerGraphId = resolveCallerGraphId(site.inScope, scopes, nodeLookup);
-  const targetGraphId = resolveDefGraphId(targetDef.filePath, targetDef, nodeLookup);
+  const callerGraphId = resolveCallerGraphId(
+    site.inScope,
+    scopes,
+    nodeLookup,
+    callerCache,
+    defCache,
+  );
+  const targetGraphId = resolveDefGraphId(targetDef.filePath, targetDef, nodeLookup, defCache);
   const edgeType = mapReferenceKindToEdgeType(site.kind as Reference['kind']);
   if (callerGraphId === undefined) return false;
   if (targetGraphId === undefined) return false;
@@ -126,8 +134,16 @@ export function tryEmitEdgeWithExplicitTargetId(
   seen: Set<string>,
   confidence = 0.85,
   collapseByCallerTarget = false,
+  callerCache?: Map<ScopeId, string | undefined>,
+  defCache?: Map<string, string | undefined>,
 ): boolean {
-  const callerGraphId = resolveCallerGraphId(site.inScope, scopes, nodeLookup);
+  const callerGraphId = resolveCallerGraphId(
+    site.inScope,
+    scopes,
+    nodeLookup,
+    callerCache,
+    defCache,
+  );
   const edgeType = mapReferenceKindToEdgeType(site.kind as Reference['kind']);
   if (callerGraphId === undefined) return false;
   if (edgeType === undefined) return false;

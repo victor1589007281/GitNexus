@@ -57,6 +57,7 @@ import type {
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../graph/types.js';
 import type { ScopeResolutionIndexes } from './model/scope-resolution-indexes.js';
+import { yieldControl } from './utils/yield-control.js';
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
@@ -78,7 +79,12 @@ export interface EmitReferencesInput {
   readonly referenceIndex: ReferenceIndex;
   /** Human-consumable label for the `reason` prefix. Defaults to `'scope-resolution'`. */
   readonly sourceLabel?: string;
+  /** Optional progress callback for long-running emission. */
+  onProgress?: (processed: number, total: number) => void;
 }
+
+const EMIT_BATCH_SIZE = 10_000;
+const EMIT_YIELD_INTERVAL = 50_000;
 
 /**
  * Drain `referenceIndex.bySourceScope` into graph edges.
@@ -86,17 +92,31 @@ export interface EmitReferencesInput {
  * The scope-tree flush is controlled separately by
  * `INGESTION_EMIT_SCOPES` — callers can run `emitReferencesToGraph`
  * without scope-node emission or layer the two calls as needed.
+ *
+ * Emits edges in batches (10K) and yields to the event loop every 50K
+ * edges so progress callbacks and signal handlers can fire.
  */
-export function emitReferencesToGraph(input: EmitReferencesInput): EmitStats {
-  const { graph, scopes, referenceIndex } = input;
+export async function emitReferencesToGraph(input: EmitReferencesInput): Promise<EmitStats> {
+  const { graph, scopes, referenceIndex, onProgress } = input;
   const sourceLabel = input.sourceLabel ?? 'scope-resolution';
 
   let edgesEmitted = 0;
   let skippedNoCaller = 0;
   let skippedMissingTarget = 0;
+  let processed = 0;
+
+  // Pre-compute total for progress reporting
+  let totalRefs = 0;
+  for (const refs of referenceIndex.bySourceScope.values()) {
+    totalRefs += refs.length;
+  }
+
+  // Batch buffer to reduce per-edge overhead
+  let batch: Parameters<KnowledgeGraph['addRelationship']>[0][] = [];
 
   for (const [fromScope, refs] of referenceIndex.bySourceScope) {
     for (const ref of refs) {
+      processed++;
       const targetDef = scopes.defs.get(ref.toDef);
       if (targetDef === undefined) {
         skippedMissingTarget++;
@@ -107,10 +127,32 @@ export function emitReferencesToGraph(input: EmitReferencesInput): EmitStats {
         skippedNoCaller++;
         continue;
       }
-      graph.addRelationship(buildRelationship(ref, callerId, targetDef, sourceLabel));
+      batch.push(buildRelationship(ref, callerId, targetDef, sourceLabel));
+
+      if (batch.length >= EMIT_BATCH_SIZE) {
+        for (const rel of batch) {
+          graph.addRelationship(rel);
+          edgesEmitted++;
+        }
+        batch = [];
+      }
+
+      if (processed % EMIT_YIELD_INTERVAL === 0) {
+        onProgress?.(processed, totalRefs);
+        await yieldControl();
+      }
+    }
+  }
+
+  // Flush remaining batch
+  if (batch.length > 0) {
+    for (const rel of batch) {
+      graph.addRelationship(rel);
       edgesEmitted++;
     }
   }
+
+  onProgress?.(processed, totalRefs);
 
   const scopeStats = isScopeEmissionEnabled()
     ? emitScopeGraph({ graph, scopes })

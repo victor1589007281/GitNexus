@@ -14,6 +14,9 @@
 
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { isDev } from '../utils/env.js';
+import { PHASE_TIMEOUTS, PHASE_CRITICALITY } from '../pipeline-config.js';
+import { PhaseHealthMonitor } from '../observability/health-monitor.js';
+import { syncLog } from '../utils/sync-logger.js';
 
 import { logger } from '../../logger.js';
 /**
@@ -139,6 +142,33 @@ function findCyclePath(
 }
 
 /**
+ * Execute a phase with an optional timeout.
+ *
+ * For truly CPU-bound synchronous loops the timeout only fires after the event
+ * loop regains control; pair with `PhaseHealthMonitor` for hard timeout coverage.
+ */
+async function runPhaseWithTimeout<T>(
+  phase: PipelinePhase<T>,
+  ctx: PipelineContext,
+  declaredDeps: ReadonlyMap<string, PhaseResult<unknown>>,
+): Promise<T> {
+  const timeoutMs = PHASE_TIMEOUTS[phase.name];
+  if (!timeoutMs || timeoutMs <= 0) {
+    return phase.execute(ctx, declaredDeps);
+  }
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Phase '${phase.name}' timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    // Ensure the timer doesn't keep the process alive if the phase completes
+    timer.unref?.();
+  });
+
+  return Promise.race([phase.execute(ctx, declaredDeps), timeoutPromise]);
+}
+
+/**
  * Execute a set of pipeline phases in dependency order.
  *
  * @param phases  All phases to execute (order doesn't matter — sorted internally)
@@ -173,12 +203,50 @@ export async function runPipeline(
   }
   const results = new Map<string, PhaseResult<unknown>>();
 
+  // ── Checkpoint restore ──────────────────────────────────────────────────
+  if (ctx.checkpointStore) {
+    const checkpoint = await ctx.checkpointStore.load();
+    if (checkpoint) {
+      for (const node of checkpoint.nodes) {
+        ctx.graph.addNode(node);
+      }
+      for (const rel of checkpoint.relationships) {
+        ctx.graph.addRelationship(rel);
+      }
+      for (const [phaseName, rawResult] of checkpoint.results) {
+        const phaseDef = sorted.find((p) => p.name === phaseName);
+        const output =
+          phaseDef?.deserializeOutput && rawResult !== undefined
+            ? phaseDef.deserializeOutput(rawResult.output)
+            : rawResult.output;
+        results.set(phaseName, {
+          phaseName: rawResult.phaseName,
+          output,
+          durationMs: rawResult.durationMs,
+        });
+      }
+      if (isDev) {
+        logger.info(
+          `⏩ Resumed from checkpoint: ${checkpoint.results.size}/${sorted.length} phases already completed`,
+        );
+      }
+    }
+  }
+
   for (const phase of sorted) {
+    if (results.has(phase.name)) {
+      if (isDev) {
+        logger.info(`⏩ Phase: ${phase.name} (restored from checkpoint)`);
+      }
+      continue;
+    }
+
     const start = Date.now();
 
     if (isDev) {
       logger.info(`▶ Phase: ${phase.name}`);
     }
+    syncLog('pipeline', `Phase '${phase.name}' starting`);
 
     // Only expose declared dependencies — prevents hidden coupling to undeclared phases.
     const declaredDeps = new Map<string, PhaseResult<unknown>>();
@@ -188,10 +256,35 @@ export async function runPipeline(
     }
 
     let output: unknown;
+    let failed = false;
+    const isCritical = PHASE_CRITICALITY[phase.name] ?? true;
+    const healthMonitor = new PhaseHealthMonitor(phase.name, 120_000);
+
     try {
-      output = await phase.execute(ctx, declaredDeps);
+      output = await runPhaseWithTimeout(phase, ctx, declaredDeps);
+      healthMonitor.dispose();
     } catch (err) {
+      healthMonitor.dispose();
+      failed = true;
       const originalMessage = err instanceof Error ? err.message : String(err);
+
+      if (!isCritical) {
+        // Graceful degradation: log the failure and continue with empty output
+        logger.warn(`Phase '${phase.name}' failed (non-critical): ${originalMessage}`);
+        syncLog('pipeline', `Phase '${phase.name}' failed (non-critical): ${originalMessage}`);
+        // Don't emit onProgress here — PipelinePhase type is too narrow for
+        // arbitrary phase names.  Sync log is sufficient for observability.
+        // Store an undefined result so downstream phases see "missing" rather
+        // than throwing.  This matches the shape consumers expect when a phase
+        // is skipped.
+        results.set(phase.name, {
+          phaseName: phase.name,
+          output: undefined,
+          durationMs: Date.now() - start,
+        });
+        continue;
+      }
+
       const wrapped = new Error(`Phase '${phase.name}' failed: ${originalMessage}`, {
         cause: err,
       });
@@ -222,6 +315,17 @@ export async function runPipeline(
 
     if (isDev) {
       logger.info(`✓ Phase: ${phase.name} (${durationMs}ms)`);
+    }
+    syncLog('pipeline', `Phase '${phase.name}' completed in ${durationMs}ms`);
+
+    if (ctx.checkpointStore) {
+      const serialized = phase.serializeOutput ? phase.serializeOutput(output) : output;
+      try {
+        await ctx.checkpointStore.savePhase(phase.name, serialized, durationMs, ctx.graph);
+      } catch (saveErr) {
+        const msg = saveErr instanceof Error ? saveErr.message : String(saveErr);
+        logger.warn(`Checkpoint save failed for phase '${phase.name}': ${msg}`);
+      }
     }
   }
 

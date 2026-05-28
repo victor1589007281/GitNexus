@@ -51,3 +51,18 @@ GitNexus 在索引大型代码库时失败（已在 Percona Server ~21K C++ 文�
 5. **[可观测性：进度报告](05-progress-reporting.md)** —— 同步阶段定期 setImmediate 让步，输出细粒度进度和子阶段耗时统计，结构化 Metrics + Trace + Health Check
 
 6. **[可观测性与断点续传](06-observability-checkpoint.md)** —— 阶段级 + 细粒度 Checkpoint（crossFile 批次级、parse 文件级、scopeResolution 子阶段级 + 引用站点级），崩溃后仅重跑未完成的最小单元；全内存累积改为流式增量输出；心跳健康检查、结构化 Trace 与 Metrics
+
+---
+
+## Implementation Status
+
+> Updated: 2026-05-27
+
+| # | 文档 | 总体状态 | 关键已完成 | 关键未完成 |
+|---|------|---------|-----------|-----------|
+| 1 | [crossFile 内存优化](01-memory-optimization.md) | **已完成** | CompactEdgeStore + CSR 视图、CompactSymbolIndex、FileEdgeSink（批次增量刷盘）、cross-file-worker.ts（Transferable ArrayBuffer） | — |
+| 2 | [scopeResolution 性能](02-scope-resolution-performance.md) | **已完成** | `scope-resolution-worker.ts`、LookupResultCache（FNV-1a 复合键）、MroCache（Set 化 O(1) ancestor）、emit-references.ts 异步 10K 批次 + yieldControl、run.ts 4 子阶段 metrics + syncLog | — |
+| 3 | [communities 可靠性](03-communities-phase-reliability.md) | **已完成** | `runLeidenInWorker()` + 60s 超时 + `worker.terminate()` + 降级回退（社区 0）、紧凑二进制图序列化（≥50K 边自动切至 Uint32Array） | — |
+| 4 | [流水线弹性](04-pipeline-resilience.md) | **已完成** | `pipeline-config.ts`（集中式配置）、env var 跳过一致性修复、`runPhaseWithTimeout()`、PhaseHealthMonitor、PHASE_CRITICALITY 优雅降级 | — |
+| 5 | [进度报告与可观测性](05-progress-reporting.md) | **已完成** | `yieldControl()`、`syncLog`（fs.writeSync）、PhaseMetricsCollector（子阶段 + 内存峰值）、PhaseHealthMonitor、PipelineTracer（trace.jsonl）、`index-report.json` | — |
+| 6 | [断点续传 Checkpoint](06-observability-checkpoint.md) | **已完成** | 阶段级 CheckpointStore、细粒度 checkpoint（crossFile 批次级 / parse 文件级 / scopeResolution 子阶段级）、FileEdgeSink 流式增量输出、PhaseMetricsCollector、PhaseHealthMonitor、PipelineTracer + `trace.jsonl`、`index-report.json` | — |

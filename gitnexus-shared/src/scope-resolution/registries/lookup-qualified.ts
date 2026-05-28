@@ -20,6 +20,7 @@ import type { Resolution } from '../types.js';
 import { composeEvidence, confidenceFromEvidence } from './evidence.js';
 import { compareByConfidenceWithTiebreaks, type TieBreakKey } from './tie-breaks.js';
 import type { RegistryContext } from './context.js';
+import { getAcceptedKindsSet } from './lookup-core.js';
 
 export interface LookupQualifiedParams {
   readonly acceptedKinds: readonly NodeLabel[];
@@ -42,7 +43,7 @@ export function lookupQualified(
   const defIds = ctx.qualifiedNames.get(qualifiedName);
   if (defIds.length === 0) return EMPTY;
 
-  const acceptedKinds = new Set<NodeLabel>(params.acceptedKinds);
+  const acceptedKinds = getAcceptedKindsSet(params.acceptedKinds);
 
   const resolutions: Resolution[] = [];
   const tieKeys = new Map<string, TieBreakKey>();

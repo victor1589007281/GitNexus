@@ -104,7 +104,7 @@ export function lookupCore(
   params: CoreLookupParams,
   ctx: RegistryContext,
 ): readonly Resolution[] {
-  const acceptedKinds = new Set<NodeLabel>(params.acceptedKinds);
+  const acceptedKinds = getAcceptedKindsSet(params.acceptedKinds);
   const perCandidate = new Map<DefId, CandidateState>();
 
   // ── Step 1: lexical scope-chain walk ──────────────────────────────────
@@ -192,6 +192,8 @@ function ensureCandidate(
  * iff a scope with any `bindings.get(name)` entries was found — the
  * caller uses this to decide whether to run the global fallback.
  */
+const MAX_SCOPE_DEPTH = 1000;
+
 function walkLexicalChain(
   name: string,
   startScope: ScopeId,
@@ -201,11 +203,9 @@ function walkLexicalChain(
 ): boolean {
   let currentId: ScopeId | null = startScope;
   let depth = 0;
-  const visited = new Set<ScopeId>();
 
   while (currentId !== null) {
-    if (visited.has(currentId)) return false;
-    visited.add(currentId);
+    if (++depth > MAX_SCOPE_DEPTH) return false;
 
     const scope: Scope | undefined = ctx.scopes.getScope(currentId);
     if (scope === undefined) return false;
@@ -214,13 +214,12 @@ function walkLexicalChain(
     if (bindings !== undefined && bindings.length > 0) {
       for (const binding of bindings) {
         if (!acceptedKinds.has(binding.def.type)) continue;
-        recordLexicalHit(perCandidate, binding, depth);
+        recordLexicalHit(perCandidate, binding, depth - 1);
       }
       return true; // hard shadow regardless of kind-filter survivorship
     }
 
     currentId = scope.parent;
-    depth++;
   }
 
   return false;
@@ -263,7 +262,9 @@ function walkReceiverTypeBinding(
   if (ownerDef === undefined) return;
 
   // Walk the owner itself at depth 0, then its MRO chain.
-  const walk: DefId[] = [ownerDefId, ...ctx.methodDispatch.mroFor(ownerDefId)];
+  // mroWithSelf returns a pre-computed frozen [ownerDefId, ...ancestors]
+  // array, avoiding the spread allocation of mroFor.
+  const walk = ctx.methodDispatch.mroWithSelf(ownerDefId);
 
   let mroDepth = 0;
   for (const currentOwnerId of walk) {
@@ -304,14 +305,29 @@ function lookupReceiverType(
   receiverName: string,
   ctx: RegistryContext,
 ): DefId | undefined {
+  const cache = ctx.receiverTypeCache;
+  if (cache !== undefined) {
+    const cacheKey = `${startScope}\x00${receiverName}`;
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined || cache.has(cacheKey)) {
+      return cached;
+    }
+  }
+
   let currentId: ScopeId | null = startScope;
-  const visited = new Set<ScopeId>();
+  let depth = 0;
+  let result: DefId | undefined;
   while (currentId !== null) {
-    if (visited.has(currentId)) return undefined;
-    visited.add(currentId);
+    if (++depth > MAX_SCOPE_DEPTH) {
+      result = undefined;
+      break;
+    }
 
     const scope = ctx.scopes.getScope(currentId);
-    if (scope === undefined) return undefined;
+    if (scope === undefined) {
+      result = undefined;
+      break;
+    }
 
     const typeRef = scope.typeBindings.get(receiverName);
     if (typeRef !== undefined) {
@@ -320,15 +336,21 @@ function lookupReceiverType(
       // `resolveTypeRef` would do, but we keep this path lean and let
       // callers pre-resolve if they want the richer semantics.
       const candidateIds = ctx.qualifiedNames.get(typeRef.rawName);
-      if (candidateIds.length === 1) return candidateIds[0];
+      if (candidateIds.length === 1) {
+        result = candidateIds[0];
+      }
       // Ambiguous (≥ 2) or missing (0) — caller must pre-resolve via
       // `resolveTypeRef` (#916) if they want the richer semantics. We
       // intentionally do NOT re-implement a simple-name fallback here.
-      return undefined;
+      break;
     }
     currentId = scope.parent;
   }
-  return undefined;
+
+  if (cache !== undefined) {
+    cache.set(`${startScope}\x00${receiverName}`, result);
+  }
+  return result;
 }
 
 function collectOwnedMembers(
@@ -446,6 +468,14 @@ function applyArityFilter(
 // ─── Step 7 implementation ─────────────────────────────────────────────────
 
 function rankCandidates(perCandidate: Map<DefId, CandidateState>): readonly Resolution[] {
+  // Fast path: single candidate needs no sorting or tie-break map.
+  if (perCandidate.size === 1) {
+    const state = perCandidate.values().next().value as CandidateState;
+    const evidence = composeEvidence(state.signals as RawSignals);
+    const confidence = confidenceFromEvidence(evidence);
+    return [{ def: state.def, confidence, evidence }];
+  }
+
   const resolutions: Resolution[] = [];
   const tieKeys = new Map<string, TieBreakKey>();
 
@@ -457,9 +487,22 @@ function rankCandidates(perCandidate: Map<DefId, CandidateState>): readonly Reso
   }
 
   resolutions.sort((a, b) => compareByConfidenceWithTiebreaks(a, b, tieKeys));
-  return Object.freeze(resolutions);
+  return resolutions;
 }
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
-const EMPTY: readonly Resolution[] = Object.freeze([]);
+const EMPTY: readonly Resolution[] = [];
+
+// Cache accepted-kinds Sets because the same frozen arrays are reused by
+// every registry lookup (CLASS_KINDS, METHOD_KINDS, FIELD_KINDS).
+const acceptedKindSets = new Map<readonly NodeLabel[], ReadonlySet<NodeLabel>>();
+
+export function getAcceptedKindsSet(arr: readonly NodeLabel[]): ReadonlySet<NodeLabel> {
+  let set = acceptedKindSets.get(arr);
+  if (set === undefined) {
+    set = new Set(arr);
+    acceptedKindSets.set(arr, set);
+  }
+  return set;
+}
