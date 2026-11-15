@@ -63,7 +63,7 @@ export const PHASE_TIMEOUTS: Readonly<Record<string, number>> = {
   structure: 5 * 60 * 1000, // 5 min
   markdown: 2 * 60 * 1000, // 2 min
   cobol: 2 * 60 * 1000, // 2 min
-  parse: 30 * 60 * 1000, // 30 min
+  parse: 120 * 60 * 1000, // 120 min
   routes: 5 * 60 * 1000, // 5 min
   tools: 5 * 60 * 1000, // 5 min
   orm: 5 * 60 * 1000, // 5 min

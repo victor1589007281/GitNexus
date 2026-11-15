@@ -258,7 +258,8 @@ export async function runPipeline(
     let output: unknown;
     let failed = false;
     const isCritical = PHASE_CRITICALITY[phase.name] ?? true;
-    const healthMonitor = new PhaseHealthMonitor(phase.name, 120_000);
+    const healthTimeoutMs = phase.name === 'parse' ? 300_000 : 120_000;
+    const healthMonitor = new PhaseHealthMonitor(phase.name, healthTimeoutMs);
 
     try {
       output = await runPhaseWithTimeout(phase, ctx, declaredDeps);

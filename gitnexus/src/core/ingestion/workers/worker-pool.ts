@@ -329,7 +329,7 @@ const WORKER_READY_TIMEOUT_MS = 5_000;
  * throughput gain. Operators on bigger machines override via
  * `GITNEXUS_WORKER_POOL_SIZE` or `--workers <N>`.
  */
-const DEFAULT_POOL_SIZE_CAP = 16;
+const DEFAULT_POOL_SIZE_CAP = 32;
 
 function positiveInteger(value: unknown): number | undefined {
   const parsed = typeof value === 'string' ? Number(value) : value;

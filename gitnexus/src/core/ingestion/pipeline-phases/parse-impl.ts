@@ -106,7 +106,7 @@ import { logger } from '../../logger.js';
  * — previously this was a module-load IIFE, which froze the env value at
  * import time and meant per-call option threading silently no-op'd.
  */
-const DEFAULT_CHUNK_BYTE_BUDGET = 2 * 1024 * 1024;
+const DEFAULT_CHUNK_BYTE_BUDGET = 8 * 1024 * 1024;
 
 function resolveChunkByteBudget(options?: PipelineOptions): number {
   const opt = options?.chunkByteBudget;
