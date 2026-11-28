@@ -30,6 +30,7 @@ import {
   isMissingShadowSidecarError,
   isReadOnlyShadowReplayError,
   preflightLbugSidecars,
+  quarantineUnusableWalCheckpointArchive,
   quarantineWalForMissingShadow,
   renameFailureMessage,
   statIfExists,
@@ -415,11 +416,59 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
       logger: poolSidecarLogger,
       allowQuarantine: true,
     });
-    db = createLbugDatabase(lbug, dbPath, {
-      readOnly: true,
-      throwOnWalReplayFailure: false,
-    });
-    await db.init();
+
+    // ── Strict-first open ────────────────────────────────────────────────────
+    // `throwOnWalReplayFailure: false` documents itself as "silently ignore the
+    // failure and replay up to where the error occurred", but in
+    // @ladybugdb/core 0.18.x a *checksum* rejection is not ignored: the native
+    // code proceeds and SIGSEGVs, killing the whole MCP server with no JS-level
+    // chance to recover (kubernetes index: a leftover `lbug.wal.checkpoint`
+    // archive from an aborted checkpoint → every `gitnexus context` call exited
+    // 139). Opening strictly first turns that into a catchable error.
+    const openWith = async (throwOnWalReplayFailure: boolean): Promise<lbug.Database> => {
+      const candidate = createLbugDatabase(lbug, dbPath, {
+        readOnly: true,
+        throwOnWalReplayFailure,
+      });
+      try {
+        await candidate.init();
+        return candidate;
+      } catch (err) {
+        await candidate.close().catch(() => {});
+        throw err;
+      }
+    };
+
+    try {
+      db = await openWith(true);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (isWalCorruptionError(err)) {
+        // A rejected archived WAL is the one sidecar the reactive `.wal`
+        // quarantine in `doInitLbug` cannot clean up. Move it aside and retry
+        // strictly; if there is no archive, rethrow so that existing reactive
+        // path quarantines the live WAL instead.
+        const moved = await quarantineUnusableWalCheckpointArchive(dbPath, {
+          logger: poolSidecarLogger,
+          reason: 'the engine rejected it with a WAL checksum error',
+        });
+        if (!moved) throw err;
+        db = await openWith(true);
+      } else if (
+        isReadOnlyShadowReplayError(err) ||
+        isMissingShadowSidecarError(err) ||
+        /\bwal\b|replay/i.test(message)
+      ) {
+        // Replay-related but not a checksum rejection: keep the documented
+        // lenient contract ("replay up to where the error occurred"). The probe
+        // below then owns the read-only shadow-replay / missing-shadow cases.
+        db = await openWith(false);
+      } else {
+        // Unrelated failure (lock, IO, ...): do not mask it behind a second
+        // open attempt.
+        throw err;
+      }
+    }
     try {
       await probeDatabaseForShadowReplay(db);
     } catch (err) {

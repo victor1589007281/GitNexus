@@ -354,7 +354,10 @@ export const streamAllCSVsToDisk = async (
         break;
       case 'Community': {
         const keywords = node.properties.keywords || [];
-        const keywordsStr = `[${keywords.map((k: string) => `'${k.replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/,/g, '\\,')}'`).join(',')}]`;
+        // NOTE: unlike the other columns this array literal is not routed
+        // through escapeCSVField, so sanitize here — a lone surrogate would
+        // otherwise be written as WTF-8 and rejected by CSV COPY.
+        const keywordsStr = `[${keywords.map((k: string) => `'${sanitizeUTF8(String(k)).replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/,/g, '\\,')}'`).join(',')}]`;
         await communityWriter.addRow(
           [
             escapeCSVField(node.id),

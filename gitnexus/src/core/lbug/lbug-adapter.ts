@@ -14,7 +14,7 @@ import {
   STALE_HASH_SENTINEL,
   NodeTableName,
 } from './schema.js';
-import { streamAllCSVsToDisk } from './csv-generator.js';
+import { streamAllCSVsToDisk, sanitizeUTF8 } from './csv-generator.js';
 import type { CachedEmbedding } from '../embeddings/types.js';
 import { extensionManager, type ExtensionEnsureOptions } from './extension-loader.js';
 import {
@@ -856,7 +856,12 @@ export const loadGraphToLbug = async (
 
   const log = onProgress || (() => {});
 
-  const csvDir = path.join(storagePath, 'csv');
+  // Per-run directory: `streamAllCSVsToDisk` rm -rf's its target before
+  // writing, so a fixed `csv/` lets a second analyze on the same repo
+  // truncate the files the first one is still COPYing from. That tear is
+  // how rows end up with another generation's bytes cut mid-character —
+  // i.e. invalid UTF-8 that later kills CREATE_FTS_INDEX's lower().
+  const csvDir = path.join(storagePath, `csv-${process.pid}-${Date.now()}`);
 
   log('Streaming CSVs to disk...');
   const csvResult = await streamAllCSVsToDisk(graph, repoPath, csvDir);
@@ -1141,7 +1146,10 @@ export const insertNodeToLbug = async (
       if (v === null || v === undefined) return 'NULL';
       if (typeof v === 'number') return String(v);
       // Escape backslashes first (for Windows paths), then single quotes
-      return `'${String(v).replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/\n/g, '\\n').replace(/\r/g, '\\r')}'`;
+      // sanitizeUTF8 first: the Cypher parser turns a lone-surrogate escape
+      // into WTF-8 bytes, which the engine stores as an invalid-UTF-8 VARCHAR
+      // (later fatal for `lower()` / FTS index builds).
+      return `'${sanitizeUTF8(String(v)).replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/\n/g, '\\n').replace(/\r/g, '\\r')}'`;
     };
 
     // Build INSERT query based on node type
@@ -1213,8 +1221,9 @@ export const batchInsertNodesToLbug = async (
   const escapeValue = (v: any): string => {
     if (v === null || v === undefined) return 'NULL';
     if (typeof v === 'number') return String(v);
-    // Escape backslashes first (for Windows paths), then single quotes, then newlines
-    return `'${String(v).replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/\n/g, '\\n').replace(/\r/g, '\\r')}'`;
+    // sanitizeUTF8 first: the Cypher parser turns a lone-surrogate escape
+    // into WTF-8 bytes, which the engine stores as an invalid-UTF-8 VARCHAR.
+    return `'${sanitizeUTF8(String(v)).replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/\n/g, '\\n').replace(/\r/g, '\\r')}'`;
   };
 
   // Open a single connection for all inserts
@@ -1861,6 +1870,181 @@ export const loadVectorExtension = async (
   if (loaded && useModuleState) vectorExtensionLoaded = true;
   return loaded;
 };
+// ---------------------------------------------------------------------------
+// Invalid-UTF-8 self-repair for FTS-indexed text
+// ---------------------------------------------------------------------------
+
+/**
+ * LadybugDB stores VARCHAR values as raw bytes. The engine raises
+ * `Runtime exception: Failed calling LOWER: Invalid UTF-8.` when the FTS
+ * stemmer lowercases a value whose bytes are not valid UTF-8. That value can
+ * reach the store without going through `escapeCSVField` (which strips lone
+ * surrogates): a Cypher literal containing a `\uD800`-style escape, a page
+ * left behind by an unclean shutdown whose WAL shadow sidecar went missing,
+ * or data written by an older engine build. An incremental run cannot rewrite
+ * those rows (they belong to unchanged files), so the FTS rebuild fails and
+ * the whole run dead-ends behind the `incrementalInProgress` flag — the only
+ * documented way out is `analyze --force`, i.e. a full rebuild.
+ *
+ * The functions below detect such rows by reading the raw bytes with
+ * `encode()` and rewrite only the offending columns, so the index build can
+ * succeed without a rebuild.
+ */
+
+const INVALID_UTF8_PATTERN = /invalid utf-?8/i;
+
+/** True when the engine rejected an operation because a stored string is not valid UTF-8. */
+export const isInvalidUtf8Error = (error: unknown): boolean =>
+  INVALID_UTF8_PATTERN.test(error instanceof Error ? error.message : String(error));
+
+/** Hard cap: beyond this many damaged rows a full rebuild is the safer recovery. */
+const MAX_UTF8_REPAIRS = 500;
+
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+// Non-fatal decode turns each invalid byte into U+FFFD, i.e. valid UTF-8 again.
+const LENIENT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
+
+const IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+const asUtf8Bytes = (value: unknown): Uint8Array | null => {
+  if (value instanceof Uint8Array) return value;
+  // Some driver versions surface BLOBs as the JSON shape {type:'Buffer',data:[...]}.
+  const wrapped = value as { type?: string; data?: number[] } | null;
+  if (wrapped && wrapped.type === 'Buffer' && Array.isArray(wrapped.data)) {
+    return Uint8Array.from(wrapped.data);
+  }
+  return null;
+};
+
+export interface Utf8RepairResult {
+  table: string;
+  columns: string[];
+  scanned: number;
+  repaired: number;
+}
+
+/**
+ * Rewrite rows whose `properties` columns do not hold valid UTF-8.
+ *
+ * Detection reads `encode(col)` (raw stored bytes) rather than the decoded
+ * value: the JS binding replaces invalid bytes with U+FFFD on read, which
+ * would hide the damage and make a write-back a no-op without knowing which
+ * rows to touch. Repairs are applied after the scan cursor is drained, via
+ * prepared statements with parameters (no literal escaping involved).
+ */
+export const repairInvalidUtf8Rows = async (
+  tableName: string,
+  properties: string[],
+): Promise<Utf8RepairResult> => {
+  if (!conn) {
+    throw new Error('LadybugDB not initialized. Call initLbug first.');
+  }
+  if (!IDENTIFIER_PATTERN.test(tableName)) {
+    throw new Error(`Invalid node table name for UTF-8 repair: ${tableName}`);
+  }
+  const columns = properties.filter((p) => IDENTIFIER_PATTERN.test(p));
+  if (columns.length === 0) {
+    return { table: tableName, columns, scanned: 0, repaired: 0 };
+  }
+
+  const select = `MATCH (n:${tableName}) RETURN n.id AS id${columns
+    .map((c) => `, encode(n.${c}) AS ${c}`)
+    .join('')}`;
+  const raw = await conn.query(select);
+  const results = Array.isArray(raw) ? raw : [raw];
+  const pending: Array<{ id: string; values: Record<string, string> }> = [];
+  let scanned = 0;
+
+  try {
+    for (const result of results) {
+      while (result.hasNext()) {
+        const row = (await result.getNext()) as Record<string, unknown> | null;
+        if (!row) break;
+        scanned++;
+        const values: Record<string, string> = {};
+        for (const column of columns) {
+          const bytes = asUtf8Bytes(row[column]);
+          if (!bytes) continue; // NULL
+          try {
+            STRICT_UTF8_DECODER.decode(bytes);
+          } catch {
+            values[column] = sanitizeUTF8(LENIENT_UTF8_DECODER.decode(bytes));
+          }
+        }
+        if (Object.keys(values).length > 0) {
+          pending.push({ id: String(row.id ?? ''), values });
+          if (pending.length > MAX_UTF8_REPAIRS) {
+            throw new Error(
+              `${tableName} has more than ${MAX_UTF8_REPAIRS} rows with invalid UTF-8; ` +
+                'run `gitnexus analyze --force` to rebuild the graph store instead of repairing in place.',
+            );
+          }
+        }
+      }
+    }
+  } finally {
+    for (const result of results) {
+      try {
+        result.close();
+      } catch {
+        /* already drained/closed */
+      }
+    }
+  }
+
+  for (const { id, values } of pending) {
+    const cols = Object.keys(values);
+    const setClause = cols.map((c, i) => `n.${c} = $v${i}`).join(', ');
+    const params: Record<string, string> = { id };
+    cols.forEach((c, i) => {
+      params[`v${i}`] = values[c];
+    });
+    await executePrepared(`MATCH (n:${tableName}) WHERE n.id = $id SET ${setClause}`, params);
+  }
+
+  if (pending.length > 0) {
+    // A VARCHAR only holds invalid UTF-8 when the store itself is damaged —
+    // every write path sanitizes (CSV) or re-encodes (params) its input. Seen
+    // in practice after an interrupted run + WAL recovery: rows kept their
+    // id/filePath while their string data pointed at an older generation's
+    // bytes, truncated mid-character. Repairing unblocks the FTS build, but
+    // the rows' *content* is still wrong, so say so instead of implying the
+    // index is now trustworthy.
+    logger.warn(
+      `FTS: repaired invalid UTF-8 in ${pending.length} ${tableName} row(s) ` +
+        `(${columns.join(', ')}); replaced bad bytes with U+FFFD. ` +
+        'Invalid UTF-8 in a VARCHAR means the graph store is damaged (interrupted run / ' +
+        'unsafe WAL recovery), so those rows\' content may still be wrong — run ' +
+        '`gitnexus analyze --force` to rebuild it from source.',
+    );
+  }
+  return { table: tableName, columns, scanned, repaired: pending.length };
+};
+
+/**
+ * Check that every indexed column of `tableName` is valid UTF-8 by letting the
+ * engine lowercase it. `lower()` rejects invalid bytes with the same
+ * `Invalid UTF-8` error the FTS stemmer raises, but running it over the whole
+ * column is far cheaper than a failed index build (measured ~0.15 s per 250k
+ * rows) and lets us repair before any index state is created.
+ *
+ * Returns true for errors unrelated to encoding (missing property on a legacy
+ * schema, etc.) so the subsequent `CREATE_FTS_INDEX` surfaces the real cause.
+ */
+const textColumnsAreValidUtf8 = async (
+  tableName: string,
+  properties: string[],
+): Promise<boolean> => {
+  if (!conn) return true;
+  const projection = properties.map((p, i) => `count(lower(n.${p})) AS c${i}`).join(', ');
+  try {
+    await queryAndDrain(conn, `MATCH (n:${tableName}) RETURN ${projection}`);
+    return true;
+  } catch (e) {
+    return !isInvalidUtf8Error(e);
+  }
+};
+
 /**
  * Create a full-text search index on a table
  * @param tableName - The node table name (e.g., 'File', 'CodeSymbol')
@@ -1888,6 +2072,24 @@ export const createFTSIndex = async (
     );
   }
 
+  // Pre-flight repair. A single invalid byte makes CREATE_FTS_INDEX abort
+  // *after* it has already created its internal tables, and those leftovers
+  // poison the index name for good:
+  //   Binder exception: Table: 0_<index>_appears_info already exists.
+  // They are invisible to `show_tables()` and cannot be dropped through
+  // Cypher, so the only recovery would be `analyze --force`. Repairing the
+  // rows first keeps a previously good index (unchanged files!) intact.
+  if (!(await textColumnsAreValidUtf8(tableName, properties))) {
+    const repaired = await repairInvalidUtf8Rows(tableName, properties);
+    if (repaired.repaired === 0 || !(await textColumnsAreValidUtf8(tableName, properties))) {
+      throw new Error(
+        `FTS index ${tableName}.${indexName} cannot be built: stored text in ` +
+          `[${properties.join(', ')}] is not valid UTF-8 and in-place repair made no progress. ` +
+          'Run `gitnexus analyze --force` to rebuild the graph store from source.',
+      );
+    }
+  }
+
   const propList = properties.map((p) => `'${p}'`).join(', ');
   const query = `CALL CREATE_FTS_INDEX('${tableName}', '${indexName}', [${propList}], stemmer := '${stemmer}')`;
 
@@ -1895,9 +2097,18 @@ export const createFTSIndex = async (
     await queryAndDrain(conn, query);
     ensuredFTSIndexes.add(key);
   } catch (e: any) {
-    if (e.message?.includes('already exists')) {
+    const message = e?.message ?? '';
+    // Narrow match: a poisoned index reports "Table: ... already exists",
+    // which is NOT the same as an already-built index.
+    if (/Index \S+ already exists/i.test(message)) {
       ensuredFTSIndexes.add(key);
       return;
+    }
+    if (isInvalidUtf8Error(e)) {
+      throw new Error(
+        `FTS index ${tableName}.${indexName} hit invalid UTF-8 despite the pre-flight repair. ` +
+          'Run `gitnexus analyze --force` to rebuild the graph store from source.',
+      );
     }
     throw e;
   }

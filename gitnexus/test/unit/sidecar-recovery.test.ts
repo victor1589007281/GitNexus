@@ -11,6 +11,7 @@ import {
   isReadOnlyShadowReplayError,
   listQuarantinedMissingShadowWals,
   preflightLbugSidecars,
+  quarantineUnusableWalCheckpointArchive,
   renameFailureMessage,
   shadowSidecarRecoveryMessage,
   TINY_ORPHAN_WAL_BYTES,
@@ -85,6 +86,50 @@ describe('LadybugDB sidecar recovery', () => {
     });
     await expect(fs.stat(`${dbPath}.wal`)).resolves.toBeDefined();
     expect(log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  describe('archived WAL (`lbug.wal.checkpoint`) quarantine', () => {
+    it('renames the archive aside and warns, keeping the file for post-mortem', async () => {
+      await fs.writeFile(`${dbPath}.wal.checkpoint`, Buffer.alloc(2048, 0xab));
+      const log = logger();
+
+      const moved = await quarantineUnusableWalCheckpointArchive(dbPath, {
+        logger: log,
+        reason: 'engine rejected it with a WAL checksum error',
+      });
+
+      expect(moved).toBeTruthy();
+      expect(moved!.startsWith(`${dbPath}.wal.checkpoint.unusable.`)).toBe(true);
+      await expect(fs.stat(`${dbPath}.wal.checkpoint`)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await fs.stat(moved!)).size).toBe(2048);
+      expect(log.warn).toHaveBeenCalledWith(
+        expect.stringContaining('quarantined archived WAL'),
+      );
+      expect(log.warn).toHaveBeenCalledWith(
+        expect.stringContaining('WAL checksum error'),
+      );
+    });
+
+    it('returns null when there is no archive (nothing to move, no warn)', async () => {
+      const log = logger();
+
+      await expect(
+        quarantineUnusableWalCheckpointArchive(dbPath, { logger: log }),
+      ).resolves.toBeNull();
+      expect(log.warn).not.toHaveBeenCalled();
+    });
+
+    it('is idempotent: a second call finds nothing and stays silent', async () => {
+      await fs.writeFile(`${dbPath}.wal.checkpoint`, Buffer.alloc(16));
+      const log = logger();
+
+      const first = await quarantineUnusableWalCheckpointArchive(dbPath, { logger: log });
+      const second = await quarantineUnusableWalCheckpointArchive(dbPath, { logger: log });
+
+      expect(first).toBeTruthy();
+      expect(second).toBeNull();
+      expect(log.warn).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('finalize quarantines tiny orphan WAL after close', async () => {

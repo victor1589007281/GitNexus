@@ -40,7 +40,9 @@ vi.mock('../../src/core/lbug/lbug-config.js', () => ({
     'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
   isWalCorruptionError: vi.fn((err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err ?? '');
-    return /corrupt(ed)?\s+wal|invalid\s+wal\s+record/i.test(msg);
+    // Mirrors WAL_CORRUPTION_RE in lbug-config.ts, including the
+    // "the WAL file is corrupted" / checksum wordings the engine emits.
+    return /corrupt(ed)?\s+wal|invalid\s+wal\s+record|wal.*corrupt|checksum.*wal/i.test(msg);
   }),
 }));
 
@@ -77,7 +79,14 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
     });
     mockInit.mockResolvedValue(undefined);
     mockClose.mockResolvedValue(undefined);
-    (fs.stat as any).mockResolvedValue({});
+    // No archived WAL in these fixtures: opening strictly must fall through to
+    // the reactive `.wal` quarantine rather than quarantining a phantom
+    // `lbug.wal.checkpoint`.
+    (fs.stat as any).mockImplementation((p: string) =>
+      String(p).endsWith('.wal.checkpoint')
+        ? Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))
+        : Promise.resolve({}),
+    );
     (fs.rename as any).mockResolvedValue(undefined);
   });
 
@@ -100,12 +109,16 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
 
     expect(badDb.init).toHaveBeenCalledTimes(1);
     expect(createLbugDatabase).toHaveBeenCalledTimes(2);
+    // Every read-only open now starts strictly: the lenient setting turns a
+    // checksum rejection into a SIGSEGV inside native code, so it is only used
+    // as an explicit fallback. The reactive `.wal` quarantine then reopens
+    // strictly as well.
     expect(createLbugDatabase).toHaveBeenCalledWith(
       expect.anything(),
       dbPath,
       expect.objectContaining({
         readOnly: true,
-        throwOnWalReplayFailure: false,
+        throwOnWalReplayFailure: true,
       }),
     );
     expect(fs.rename).toHaveBeenCalledWith(
@@ -114,6 +127,42 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
     );
     expect(stderrWriteMock).toHaveBeenCalledWith(
       expect.stringContaining('WAL quarantined for test-repo-init'),
+    );
+  });
+
+  it('quarantines an engine-rejected lbug.wal.checkpoint and reopens strictly', async () => {
+    const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
+    const dbPath = '/tmp/test-wal-archive/lbug';
+
+    // The archive exists and the strict open rejects it with a checksum error.
+    (fs.stat as any).mockResolvedValue({ size: 1462135 });
+    const badDb = makeMockDb();
+    const goodDb = makeMockDb();
+    badDb.init = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Storage exception: Checksum verification failed, the WAL file is corrupted.'));
+    (createLbugDatabase as any).mockReturnValueOnce(badDb).mockReturnValueOnce(goodDb);
+
+    await initLbug('test-repo-wal-archive', dbPath);
+
+    expect(badDb.init).toHaveBeenCalledTimes(1);
+    expect(fs.rename).toHaveBeenCalledWith(
+      `${dbPath}.wal.checkpoint`,
+      expect.stringContaining('.wal.checkpoint.unusable.'),
+    );
+    // The live WAL is untouched — only the archived WAL is quarantined.
+    expect(fs.rename).not.toHaveBeenCalledWith(
+      `${dbPath}.wal`,
+      expect.anything(),
+    );
+    expect(createLbugDatabase).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      dbPath,
+      expect.objectContaining({ readOnly: true, throwOnWalReplayFailure: true }),
+    );
+    expect(stderrWriteMock).toHaveBeenCalledWith(
+      expect.stringContaining('quarantined archived WAL'),
     );
   });
 
@@ -141,11 +190,13 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
 
     await initLbug('test-repo-shadow-replay', dbPath);
 
+    // Strict-first: the initial open throws instead of letting the native
+    // replay path decide (see openReadOnlyDatabase).
     expect(createLbugDatabase).toHaveBeenNthCalledWith(
       1,
       expect.anything(),
       dbPath,
-      expect.objectContaining({ readOnly: true, throwOnWalReplayFailure: false }),
+      expect.objectContaining({ readOnly: true, throwOnWalReplayFailure: true }),
     );
     expect(createLbugDatabase).toHaveBeenNthCalledWith(
       2,

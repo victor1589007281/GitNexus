@@ -24,8 +24,10 @@ import {
   deleteNodesForFile,
   deleteAllCommunitiesAndProcesses,
   queryImporters,
+  dropFTSIndex,
 } from './lbug/lbug-adapter.js';
 import { createSearchFTSIndexes, verifySearchFTSIndexes } from './search/fts-indexes.js';
+import { FTS_INDEXES } from './search/fts-schema.js';
 import {
   startWalCheckpointDriver,
   type WalCheckpointDriver,
@@ -525,6 +527,12 @@ export async function runFullAnalysis(
     ? diffFileHashes(newFileHashes, existingMeta!.fileHashes)
     : undefined;
 
+  // True once `incrementalInProgress` has been persisted. A failure after
+  // that point leaves the graph store potentially half-written; the flag is
+  // what makes the NEXT run force a full rebuild, so the catch block below
+  // reports it instead of letting the error look like a plain crash.
+  let incrementalWriteStarted = false;
+
   if (isIncremental && hashDiff) {
     log(
       `Incremental: changed=${hashDiff.changed.length}, ` +
@@ -543,10 +551,27 @@ export async function runFullAnalysis(
         toWriteCount: hashDiff.toWrite.length,
       },
     });
+    incrementalWriteStarted = true;
   } else {
     // Full rebuild path: wipe DB files first.
     await closeLbug();
-    const lbugFiles = [lbugPath, `${lbugPath}.wal`, `${lbugPath}.lock`];
+    // `.shadow` is a checkpoint sidecar. `initLbug`'s orphan-sidecar cleanup
+    // removes it only after stat'ing the (now missing) main file, so a rebuild
+    // currently depends on that ordering to avoid opening a fresh DB against a
+    // stale shadow. Wiping it in the same pass removes the window instead of
+    // relying on it.
+    //
+    // `.wal.checkpoint` is deliberately NOT wiped here: it is only removable
+    // when it is a file (a directory planted at that path is what
+    // analyze-wal-checkpoint-failure.test.ts uses to force a rename failure),
+    // and `initLbug` already unlinks a stray archive file once the main DB is
+    // missing. The pool/open path quarantines an archive the engine rejects.
+    const lbugFiles = [
+      lbugPath,
+      `${lbugPath}.wal`,
+      `${lbugPath}.lock`,
+      `${lbugPath}.shadow`,
+    ];
     for (const f of lbugFiles) {
       try {
         await fs.rm(f, { recursive: true, force: true });
@@ -678,6 +703,34 @@ export async function runFullAnalysis(
       // would otherwise call deleteNodesForFile twice for the same file
       // (Bugbot LOW finding on PR #1479).
       const filesToDelete = [...new Set([...effectiveWriteSet, ...hashDiff.deleted])];
+
+      // ── Drop every FTS index before the first destructive write ────
+      //
+      //    Why: the writeback below mutates node tables directly
+      //    (`DETACH DELETE` for rewritten/dropped files, `COPY` for the
+      //    changed subgraph) and LadybugDB does not maintain the FTS
+      //    index across those writes. The index keeps documents for rows
+      //    that no longer exist, so the *next* incremental run dies on
+      //    its first delete with:
+      //      FTS index 'function_fts' is inconsistent:
+      //      document for node offset N is missing during delete
+      //    which the CLI wrapper surfaces as a bare `exit status 1`.
+      //    Dropping the indexes makes the rebuild right after the load
+      //    (createSearchFTSIndexes, phase 3) start from a consistent
+      //    state, so the corruption never accumulates.
+      //
+      //    Placement: as late as possible — the pipeline and the
+      //    importer BFS above still read from a working index, and the
+      //    window with no FTS is limited to deletes + subgraph load.
+      //    `initLbug` already loaded the FTS extension on this writable
+      //    connection; DROP_FTS_INDEX is a no-op for a missing index.
+      //    Cost (measured, 5 indexes): 0.1s to drop; the rebuild is
+      //    ~14s on a 250k-node repo / ~22s on the 865k-node linux
+      //    index, i.e. the same work a full rebuild already pays once.
+      for (const { table, indexName } of FTS_INDEXES) {
+        await dropFTSIndex(table, indexName);
+      }
+
       for (let i = 0; i < filesToDelete.length; i++) {
         const f = filesToDelete[i];
         try {
@@ -1026,6 +1079,14 @@ export async function runFullAnalysis(
       pipelineResult,
     };
   } catch (err) {
+    if (incrementalWriteStarted) {
+      const detail = err instanceof Error ? err.message : String(err);
+      log(
+        'Incremental writeback failed — the graph store may be half-written and ' +
+          '`incrementalInProgress` is still set. The next `gitnexus analyze` run will ' +
+          `force a full rebuild to restore a known-good index. Cause: ${detail}`,
+      );
+    }
     // Ensure LadybugDB is closed even on error. Stop the driver first
     // so its retry loop cannot extend an already-failing analyze.
     try {

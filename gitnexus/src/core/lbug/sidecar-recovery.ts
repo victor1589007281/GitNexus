@@ -220,6 +220,54 @@ export async function quarantineWalForMissingShadow(
   return quarantinePath;
 }
 
+/**
+ * Quarantine LadybugDB's archived WAL (`<db>.wal.checkpoint`).
+ *
+ * The native auto-checkpoint renames `<db>.wal` to `<db>.wal.checkpoint` before
+ * flushing the database pages, and removes the archive once the checkpoint
+ * completes. A leftover archive therefore means a checkpoint was interrupted —
+ * and on the next open the engine folds it into WAL recovery. When the archive
+ * fails checksum verification, that recovery either throws
+ * `Checksum verification failed, the WAL file is corrupted.` (strict) or
+ * SIGSEGVs the process (lenient) — observed on the kubernetes index, whose
+ * 1.46 MB archive from an aborted checkpoint made every `gitnexus context`
+ * call die with exit 139.
+ *
+ * Callers use this only after the engine *rejected* the archive in a strict
+ * (throwOnWalReplayFailure: true) open, so a valid archive is never touched.
+ * The file is renamed, not deleted, to keep it available for post-mortem.
+ *
+ * @returns the quarantine path, or null when there was no archive to move.
+ */
+export async function quarantineUnusableWalCheckpointArchive(
+  dbPath: string,
+  options: { logger: SidecarRecoveryLogger; reason?: string },
+): Promise<string | null> {
+  const archivePath = `${dbPath}.wal.checkpoint`;
+  // Existence check first: callers rely on `null` to mean "nothing to repair,
+  // rethrow the original error" and must not race a rename against a file that
+  // was never there.
+  if ((await statIfExists(archivePath)) === null) return null;
+  const quarantinePath = `${archivePath}.unusable.${Date.now()}-${Math.random()
+    .toString(36)
+    .slice(2)}`;
+  try {
+    await fs.rename(archivePath, quarantinePath);
+  } catch (err) {
+    if (isMissingFsError(err)) return null;
+    throw err;
+  }
+
+  warnOnce(
+    options.logger,
+    `${dbPath}:unusable-wal-archive`,
+    `GitNexus: quarantined archived WAL ${path.basename(quarantinePath)} because the engine rejected it while opening; ` +
+      'it is kept for post-mortem and the index continues from its last checkpoint' +
+      `${options.reason ? ` (${options.reason})` : ''}`,
+  );
+  return quarantinePath;
+}
+
 export async function preflightLbugSidecars(
   dbPath: string,
   options: {
