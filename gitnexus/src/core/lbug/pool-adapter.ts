@@ -38,6 +38,7 @@ import {
   isReadOnlyCheckpointInProgressError,
   isReadOnlyShadowReplayError,
   preflightLbugSidecars,
+  quarantineUnusableWalCheckpointArchive,
   quarantineWalForMissingShadow,
   renameFailureMessage,
   statIfExists,
@@ -682,10 +683,56 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
       logger: poolSidecarLogger,
       allowQuarantine: true,
     });
-    db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
-      readOnly: true,
-      throwOnWalReplayFailure: false,
-    });
+    // ── Archived-WAL strict open ─────────────────────────────────────────────
+    // `throwOnWalReplayFailure: false` documents itself as "silently ignore the
+    // failure and replay up to where the error occurred", but a *checksum*
+    // rejection is not ignored by the native code: it proceeds and SIGSEGVs,
+    // killing the whole process with no JS-level chance to recover. A leftover
+    // `lbug.wal.checkpoint` archive from an aborted checkpoint is exactly that
+    // case — on the kubernetes index a 1.46 MB archive made every
+    // `gitnexus context` call exit 139.
+    //
+    // The strict open is gated on the archive's presence: that is the only
+    // sidecar whose rejection the lenient contract cannot survive, and every
+    // other open keeps the documented lenient behavior byte-for-byte.
+    const openReadOnly = async (throwOnWalReplayFailure: boolean): Promise<lbug.Database> => {
+      const candidate = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+        readOnly: true,
+        throwOnWalReplayFailure,
+      });
+      try {
+        await candidate.init();
+        return candidate;
+      } catch (err) {
+        await candidate.close().catch(() => {});
+        throw err;
+      }
+    };
+
+    let alreadyInitialized = false;
+    if ((await statIfExists(`${dbPath}.wal.checkpoint`)) !== null) {
+      try {
+        db = await openReadOnly(true);
+        alreadyInitialized = true;
+      } catch (err) {
+        if (!isWalCorruptionError(err)) throw err;
+        // The archive is the one sidecar the reactive `.wal` quarantine in
+        // `doInitLbug` cannot clean up: park it (kept for post-mortem) and
+        // retry strictly, so the open continues from the last checkpoint.
+        const moved = await quarantineUnusableWalCheckpointArchive(dbPath, {
+          logger: poolSidecarLogger,
+          reason: 'the engine rejected it with a WAL checksum error',
+        });
+        if (moved === null) throw err;
+        db = await openReadOnly(true);
+        alreadyInitialized = true;
+      }
+    } else {
+      db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+        readOnly: true,
+        throwOnWalReplayFailure: false,
+      });
+    }
     // init() is inside the try: an interrupted checkpoint (pod killed
     // mid-CHECKPOINT leaves `lbug.wal` + `lbug.shadow`) can make the read-only
     // OPEN itself refuse — "Cannot open database in read-only mode while
@@ -693,7 +740,9 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
     // 2026-09-19). Both refusal classes recover identically below: one
     // writable open replays the WAL/completes the checkpoint.
     try {
-      await db.init();
+      // The archived-WAL path above already initialized (its helper does
+      // init+close-on-failure); the lenient path initializes here.
+      if (!alreadyInitialized) await db.init();
       await probeDatabaseForShadowReplay(db);
     } catch (err) {
       if (isMissingShadowSidecarError(err)) {

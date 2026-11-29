@@ -46,7 +46,9 @@ vi.mock('../../src/core/lbug/lbug-config.js', () => ({
     'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
   isWalCorruptionError: vi.fn((err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err ?? '');
-    return /corrupt(ed)?\s+wal|invalid\s+wal\s+record/i.test(msg);
+    // Mirrors the real classifier in lbug-config.ts (which also matches the
+    // "Checksum verification failed, the WAL file is corrupted." form).
+    return /corrupt(ed)?\s+wal|invalid\s+wal\s+record|wal.*corrupt|checksum.*wal/i.test(msg);
   }),
   isStorageVersionMismatchError: vi.fn(() => false),
   throwIfStorageVersionMismatch: vi.fn(),
@@ -83,6 +85,9 @@ function makeMockDb() {
 const ENOENT_STAT = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
 function statTinyOrphanWal(p: string): { size: number } {
   if (p.endsWith('.shadow')) throw ENOENT_STAT;
+  // No archived WAL: models a normal store, so the read-only open keeps the
+  // lenient (`throwOnWalReplayFailure: false`) contract these tests exercise.
+  if (p.endsWith('.wal.checkpoint')) throw ENOENT_STAT;
   if (p.endsWith('.wal')) return { size: 128 };
   return { size: 0 };
 }
@@ -196,6 +201,52 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
     expect(readOnlyDb1.close).toHaveBeenCalled();
     expect(writableDb.close).toHaveBeenCalled();
     expect(fs.rename).not.toHaveBeenCalled();
+  });
+
+  it('parks a rejected archived WAL and retries strictly (exit-139 backlog)', async () => {
+    // A leftover `lbug.wal.checkpoint` from an aborted checkpoint used to make
+    // the LENIENT read-only open SIGSEGV on a checksum rejection (exit 139, no
+    // JS-level recovery). With an archive present the open is strict, so the
+    // rejection is catchable; the archive is parked and the strict open retried.
+    const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
+    const dbPath = '/tmp/test-wal-archive/lbug';
+
+    (fs.stat as any).mockImplementation(async (p: string) => {
+      if (p.endsWith('.wal.checkpoint')) return { size: 64 };
+      if (p.endsWith('.shadow')) throw ENOENT_STAT;
+      if (p.endsWith('.wal')) throw ENOENT_STAT;
+      return { size: 0 };
+    });
+
+    const rejectedDb = makeMockDb();
+    const goodDb = makeMockDb();
+    rejectedDb.init = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error('Checksum verification failed, the WAL file is corrupted.'),
+      );
+    (createLbugDatabase as any).mockReturnValueOnce(rejectedDb).mockReturnValueOnce(goodDb);
+
+    await initLbug('test-repo-wal-archive', dbPath);
+
+    // Both attempts are strict — the lenient option is what crashes natively.
+    expect(createLbugDatabase).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      dbPath,
+      expect.objectContaining({ readOnly: true, throwOnWalReplayFailure: true }),
+    );
+    expect(createLbugDatabase).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      dbPath,
+      expect.objectContaining({ readOnly: true, throwOnWalReplayFailure: true }),
+    );
+    expect(rejectedDb.close).toHaveBeenCalled();
+    expect(fs.rename).toHaveBeenCalledWith(
+      dbPath + '.wal.checkpoint',
+      expect.stringContaining('.wal.checkpoint.unusable.'),
+    );
   });
 
   it('quarantines WAL and reopens read-only when the Ladybug shadow sidecar is missing', async () => {

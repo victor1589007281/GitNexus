@@ -27,6 +27,7 @@ import {
   preflightLbugSidecars,
   presentShadowUnreachableMessage,
   quarantineSidecarsForDirtyRecovery,
+  quarantineUnusableWalCheckpointArchive,
   renameFailureMessage,
   shadowSidecarRecoveryMessage,
   TINY_ORPHAN_WAL_BYTES,
@@ -120,6 +121,45 @@ describe('LadybugDB sidecar recovery', () => {
     const files = await fs.readdir(dir);
     expect(files.some((file) => file.startsWith('lbug.wal.missing-shadow.'))).toBe(true);
     expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  describe('quarantineUnusableWalCheckpointArchive', () => {
+    it('moves a rejected archive aside and keeps it for post-mortem', async () => {
+      const archive = `${dbPath}.wal.checkpoint`;
+      await fs.writeFile(archive, Buffer.alloc(64));
+      const log = logger();
+
+      const moved = await quarantineUnusableWalCheckpointArchive(dbPath, {
+        logger: log,
+        reason: 'unit test',
+      });
+
+      expect(moved).not.toBeNull();
+      await expect(fs.stat(archive)).rejects.toMatchObject({ code: 'ENOENT' });
+      const files = await fs.readdir(dir);
+      expect(files.some((f) => f.startsWith('lbug.wal.checkpoint.unusable.'))).toBe(true);
+      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('quarantined archived WAL'));
+      // The live WAL is untouched — only the archive was rejected.
+      await expect(fs.stat(`${dbPath}.wal`)).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    it('is a no-op (null) when there is no archive to move', async () => {
+      const log = logger();
+      await expect(
+        quarantineUnusableWalCheckpointArchive(dbPath, { logger: log }),
+      ).resolves.toBeNull();
+      expect(log.warn).not.toHaveBeenCalled();
+    });
+
+    it('is idempotent: a second call finds nothing and warns once', async () => {
+      await fs.writeFile(`${dbPath}.wal.checkpoint`, Buffer.alloc(8));
+      const log = logger();
+      const first = await quarantineUnusableWalCheckpointArchive(dbPath, { logger: log });
+      const second = await quarantineUnusableWalCheckpointArchive(dbPath, { logger: log });
+      expect(first).not.toBeNull();
+      expect(second).toBeNull();
+      expect(log.warn).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('can be disabled through GITNEXUS_DISABLE_LBUG_SIDECAR_PREFLIGHT', async () => {
