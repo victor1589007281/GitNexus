@@ -17,6 +17,7 @@ import { isDev } from '../utils/env.js';
 import { PhaseMetricsCollector } from '../observability/phase-metrics.js';
 import { syncLog } from '../utils/sync-logger.js';
 import { yieldEvery } from '../utils/yield-control.js';
+import { resolvePhaseTimeoutMs, withPhaseTimeout } from '../utils/phase-timeout.js';
 
 import { logger } from '../../logger.js';
 
@@ -227,7 +228,13 @@ export async function runPipeline(
 
     let output: unknown;
     try {
-      output = await phase.execute(ctx, declaredDeps);
+      // Opt-in cap (GITNEXUS_PHASE_TIMEOUT_MS / GITNEXUS_PHASE_TIMEOUTS); with
+      // nothing configured this is the phase promise itself, no timer.
+      output = await withPhaseTimeout(
+        phase.execute(ctx, declaredDeps),
+        resolvePhaseTimeoutMs(phase.name),
+        phase.name,
+      );
     } catch (err) {
       const originalMessage = err instanceof Error ? err.message : String(err);
       const wrapped = new Error(`Phase '${phase.name}' failed: ${originalMessage}`, {
