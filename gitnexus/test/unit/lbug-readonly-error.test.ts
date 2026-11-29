@@ -92,7 +92,12 @@ describe('isReadOnlyDbError', () => {
     const start = adapterSource.indexOf('export const createFTSIndex');
     const nextExport = adapterSource.indexOf('\nexport const', start + 1);
     const createBody = adapterSource.slice(start, nextExport);
-    expect(createBody).toContain("includes('already exists')");
+    // The idempotent branch must stay, but deliberately narrowed: a POISONED
+    // index reports "Table: <name> already exists", which is not the same as an
+    // already-built one, so a bare `includes('already exists')` would mistake
+    // it for success. The index-name form is the only true idempotent signal.
+    expect(createBody).toContain('already exists');
+    expect(createBody).toContain('/Index \\S+ already exists/i');
     expect(createBody).not.toContain('isReadOnlyDbError');
   });
 });
