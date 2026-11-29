@@ -242,7 +242,6 @@ export function emitCppScopeCaptures(
     });
   }
 
-  const rawMatches = getCppScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   resetCppUsingDeclarations(filePath);
 
@@ -252,6 +251,21 @@ export function emitCppScopeCaptures(
   // per file, 151s on a 194KB file that parses in 46ms. The index makes each
   // lookup O(1) after a single lazily-built pass.
   resetCppFileLookupIndex();
+
+  // A ROOT-level ERROR means tree-sitter could not fit the file into the
+  // grammar at all — binary content, a truncated file, a wall of unexpanded
+  // macros. The scope query would still walk whatever children it recovered
+  // and produce matches that no scope anchors (the file ends up with the
+  // synthetic Module scope either way), at a cost that scales with the
+  // garbage: 200 copies of a nonsense line cost 462ms of query+post-processing
+  // here versus 42ms for the equivalent amount of valid C++. Bail out early
+  // instead, after the per-file resets so a skipped file leaves no state
+  // behind.
+  if (tree.rootNode.type === 'ERROR') {
+    return [];
+  }
+
+  const rawMatches = getCppScopeQuery().matches(tree.rootNode);
 
   // Track ranges where typedef-struct/enum was captured as its concrete type
   // so we can suppress the duplicate @declaration.typedef match.
