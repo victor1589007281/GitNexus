@@ -15,8 +15,18 @@
  * See ARCHITECTURE.md for the full phase dependency diagram.
  */
 
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { createKnowledgeGraph } from '../graph/graph.js';
 import { createRelationshipIntegrityCollector } from '../graph/relationship-integrity.js';
+import { PipelineTracer } from './observability/pipeline-trace.js';
+import {
+  closeSyncLogger,
+  flushSyncLogger,
+  getSyncLogPath,
+  initSyncLogger,
+  syncLog,
+} from './utils/sync-logger.js';
 import { getProviderForFile } from './languages/index.js';
 import type { KnowledgeGraph } from '../graph/types.js';
 import type { RouteHookConfig } from './language-provider.js';
@@ -55,6 +65,7 @@ import {
   type ScopeResolutionOutput,
   type PipelinePhase,
   type PipelineContext,
+  type PhaseResult,
   type CommunitiesOutput,
   type ProcessesOutput,
 } from './pipeline-phases/index.js';
@@ -324,6 +335,16 @@ export interface PipelineOptions {
    * parse-cache key. Empty/undefined leaves route extraction unchanged.
    */
   routeHookConfig?: RouteHookConfig;
+  /**
+   * Directory for opt-in observability artifacts (`trace.jsonl`,
+   * `index-report.json`, `sync-phase.log`). When unset, the pipeline is
+   * completely uninstrumented — no tracer, no metrics timers, no files.
+   *
+   * Can also be enabled per process via `GITNEXUS_OBSERVABILITY_DIR=<dir>`
+   * or `GITNEXUS_OBSERVABILITY=1` (which writes under `<repoPath>/.gitnexus`).
+   * Opt-in on purpose: a normal analyze must not grow files in the checkout.
+   */
+  observabilityDir?: string;
 }
 
 // ── Phase registry ─────────────────────────────────────────────────────────
@@ -390,6 +411,124 @@ export function buildPhaseList(options?: PipelineOptions): PipelinePhase[] {
   );
 }
 
+// ── Observability (opt-in) ────────────────────────────────────────────────
+
+interface ObservabilityRun {
+  readonly dir: string;
+  readonly tracer: PipelineTracer;
+  readonly rootSpanId: string;
+  /** True when this run opened the process-global sync-log fd. */
+  readonly ownsLogger: boolean;
+}
+
+interface IndexReportPhase {
+  name: string;
+  durationMs: number;
+  peakMemoryMB?: number;
+  status: 'completed' | 'failed';
+}
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const v = value.trim().toLowerCase();
+  return v !== '' && v !== '0' && v !== 'false' && v !== 'no' && v !== 'off';
+}
+
+/**
+ * Where observability artifacts go, or `undefined` when the run is
+ * uninstrumented. Exactly one switch enables it: `options.observabilityDir`,
+ * `GITNEXUS_OBSERVABILITY_DIR=<dir>`, or `GITNEXUS_OBSERVABILITY=1` (which
+ * writes under `<repoPath>/.gitnexus`).
+ */
+function resolveObservabilityDir(
+  repoPath: string,
+  options?: PipelineOptions,
+): string | undefined {
+  const explicit = options?.observabilityDir ?? process.env.GITNEXUS_OBSERVABILITY_DIR;
+  if (explicit !== undefined && explicit !== '') return path.resolve(explicit);
+  if (isTruthyEnv(process.env.GITNEXUS_OBSERVABILITY)) return path.join(repoPath, '.gitnexus');
+  return undefined;
+}
+
+function startObservability(
+  repoPath: string,
+  options?: PipelineOptions,
+): ObservabilityRun | undefined {
+  const dir = resolveObservabilityDir(repoPath, options);
+  if (dir === undefined) return undefined;
+  const ownsLogger = getSyncLogPath() === null;
+  initSyncLogger(dir);
+  const tracer = new PipelineTracer(`index-${path.basename(repoPath)}-${Date.now()}`);
+  const rootSpanId = tracer.startSpan('pipeline');
+  syncLog('pipeline', 'pipeline starting', { repoPath, dir });
+  return { dir, tracer, rootSpanId, ownsLogger };
+}
+
+/**
+ * Write `trace.jsonl` + `index-report.json`, then release the logger fd.
+ * Best-effort: a diagnostic write must never turn a successful analyze into a
+ * failed one.
+ */
+async function finalizeObservability(
+  run: ObservabilityRun,
+  repoPath: string,
+  pipelineStart: number,
+  graph: KnowledgeGraph,
+  graphEmitManifest: GraphEmitManifest | undefined,
+  results: ReadonlyMap<string, PhaseResult<unknown>> | undefined,
+  failure?: string,
+): Promise<void> {
+  const totalDurationMs = Date.now() - pipelineStart;
+  run.tracer.addTag(run.rootSpanId, 'status', failure ? 'error' : 'ok');
+  run.tracer.addTag(run.rootSpanId, 'durationMs', totalDurationMs);
+  if (failure) run.tracer.addTag(run.rootSpanId, 'error', failure);
+  run.tracer.endSpan(run.rootSpanId);
+  syncLog('pipeline', failure ? `pipeline failed: ${failure}` : 'pipeline completed', {
+    durationMs: totalDurationMs,
+  });
+
+  try {
+    await fs.mkdir(run.dir, { recursive: true });
+    await fs.writeFile(path.join(run.dir, 'trace.jsonl'), run.tracer.exportJsonl(), 'utf-8');
+    if (results) {
+      const phases: IndexReportPhase[] = [...results.values()].map((result) => ({
+        name: result.phaseName,
+        durationMs: result.durationMs,
+        peakMemoryMB: result.metrics?.peakMemoryMB,
+        status: 'completed',
+      }));
+      const report = {
+        schema: 'gitnexus.index-report/1',
+        repo: repoPath,
+        startedAt: new Date(pipelineStart).toISOString(),
+        completedAt: new Date().toISOString(),
+        totalDurationMs,
+        status: failure ? 'failed' : 'completed',
+        ...(failure ? { error: failure } : {}),
+        nodeCount: graph.nodeCount,
+        relationshipCount: graph.relationshipCount,
+        streamedRelationshipRows: graphEmitManifest?.totalRows,
+        phases,
+        traceFile: path.join(run.dir, 'trace.jsonl'),
+        logFile: getSyncLogPath() ?? undefined,
+      };
+      await fs.writeFile(
+        path.join(run.dir, 'index-report.json'),
+        JSON.stringify(report, null, 2),
+        'utf-8',
+      );
+    }
+  } catch (err) {
+    syncLog(
+      'pipeline',
+      `observability write failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    flushSyncLogger();
+    if (run.ownsLogger) closeSyncLogger();
+  }
+}
+
 // ── Pipeline orchestrator ─────────────────────────────────────────────────
 
 // The graph keeps this lookup callback alive. Give it its own closure scope so
@@ -436,6 +575,7 @@ export const runPipelineFromRepo = async (
   }
 
   const phases = buildPhaseList(options);
+  const observability = startObservability(repoPath, options);
   const ctx: PipelineContext = {
     repoPath,
     graph: graphEmitSink ?? graph,
@@ -444,6 +584,7 @@ export const runPipelineFromRepo = async (
     pipelineStart,
     graphEmit: graphEmitSink,
     recordSourceHash: integrity.recordSourceHash,
+    tracer: observability?.tracer,
   };
 
   let graphEmitManifest: GraphEmitManifest | undefined;
@@ -452,6 +593,19 @@ export const runPipelineFromRepo = async (
     results = await runPipeline(phases, ctx);
     options?.signal?.throwIfAborted();
     graphEmitManifest = graphEmitSink?.finalize();
+  } catch (err) {
+    if (observability) {
+      await finalizeObservability(
+        observability,
+        repoPath,
+        pipelineStart,
+        graph,
+        undefined,
+        undefined,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    throw err;
   } finally {
     // Release per-pair fds when the pipeline threw before finalize ran.
     graphEmitSink?.close();
@@ -576,6 +730,17 @@ export const runPipelineFromRepo = async (
         result.processResult = getPhaseOutput<ProcessesOutput>(derived, 'processes').processResult;
       }
     };
+  }
+
+  if (observability) {
+    await finalizeObservability(
+      observability,
+      repoPath,
+      pipelineStart,
+      graph,
+      graphEmitManifest,
+      results,
+    );
   }
 
   return result;

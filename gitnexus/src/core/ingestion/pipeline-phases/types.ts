@@ -18,6 +18,8 @@ import type { GraphEmitControl } from '../../lbug/graph-emit-sink.js';
 import type { KnowledgeGraph } from '../../graph/types.js';
 import type { PipelineProgress } from 'gitnexus-shared';
 import type { PipelineOptions } from '../pipeline.js';
+import type { PhaseMetrics } from '../observability/phase-metrics.js';
+import type { PipelineTracer } from '../observability/pipeline-trace.js';
 
 // ── Shared context ─────────────────────────────────────────────────────────
 
@@ -41,6 +43,13 @@ export interface PipelineContext {
   readonly graphEmit?: GraphEmitControl;
   /** Exact source hashes supplied to worker parsing or cache replay. */
   readonly recordSourceHash?: (filePath: string, hash: string) => void;
+  /**
+   * Optional pipeline tracer. When present, the runner emits one span per
+   * phase (tagged with duration, status, and errors) and attaches a
+   * per-phase {@link PhaseMetrics} snapshot to each result. Off by default:
+   * absent ⇒ no spans, no metrics collectors, no timers.
+   */
+  readonly tracer?: PipelineTracer;
 }
 
 // ── Phase result wrapper ───────────────────────────────────────────────────
@@ -53,6 +62,8 @@ export interface PhaseResult<T> {
   readonly output: T;
   /** Wall-clock duration in milliseconds. */
   readonly durationMs: number;
+  /** Observability snapshot — present only when the context carries a tracer. */
+  readonly metrics?: PhaseMetrics;
 }
 
 // ── Phase definition ───────────────────────────────────────────────────────

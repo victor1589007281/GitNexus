@@ -14,6 +14,9 @@
 
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { isDev } from '../utils/env.js';
+import { PhaseMetricsCollector } from '../observability/phase-metrics.js';
+import { syncLog } from '../utils/sync-logger.js';
+import { yieldEvery } from '../utils/yield-control.js';
 
 import { logger } from '../../logger.js';
 
@@ -205,10 +208,15 @@ export async function runPipeline(
   for (const phase of sorted) {
     ctx.options?.signal?.throwIfAborted();
     const start = Date.now();
+    // Observability is opt-in: no tracer ⇒ no span, no metrics collector,
+    // no timers. A traced run pays a 2s memory sample per phase.
+    const spanId = ctx.tracer?.startSpan(phase.name);
+    const metrics = ctx.tracer ? new PhaseMetricsCollector(phase.name) : undefined;
 
     if (isDev) {
       logger.info(`▶ Phase: ${phase.name}`);
     }
+    syncLog('pipeline', `Phase '${phase.name}' starting`);
 
     // Only expose declared dependencies — prevents hidden coupling to undeclared phases.
     const declaredDeps = new Map<string, PhaseResult<unknown>>();
@@ -225,6 +233,19 @@ export async function runPipeline(
       const wrapped = new Error(`Phase '${phase.name}' failed: ${originalMessage}`, {
         cause: err,
       });
+
+      // Stop the metrics collector's memory sampler on the failure path too —
+      // the snapshot is not attached to a result, but the timer must not leak.
+      metrics?.recordError(originalMessage, false);
+      metrics?.finalize();
+
+      if (spanId) {
+        ctx.tracer?.addTag(spanId, 'status', 'error');
+        ctx.tracer?.addTag(spanId, 'error', originalMessage);
+        ctx.tracer?.addTag(spanId, 'durationMs', Date.now() - start);
+        ctx.tracer?.endSpan(spanId);
+      }
+      syncLog('pipeline', `Phase '${phase.name}' failed: ${originalMessage}`);
 
       // Emit a terminal 'error' progress event so CLI/MCP consumers see the failure
       // before the rejection propagates. Best-effort: a throwing handler must not
@@ -248,11 +269,24 @@ export async function runPipeline(
       phaseName: phase.name,
       output,
       durationMs,
+      metrics: metrics?.finalize(),
     });
+
+    if (spanId) {
+      ctx.tracer?.addTag(spanId, 'status', 'ok');
+      ctx.tracer?.addTag(spanId, 'durationMs', durationMs);
+      ctx.tracer?.endSpan(spanId);
+    }
 
     if (isDev) {
       logger.info(`✓ Phase: ${phase.name} (${durationMs}ms)`);
     }
+    syncLog('pipeline', `Phase '${phase.name}' completed in ${durationMs}ms`);
+
+    // Traced runs yield between phases so progress callbacks, signal handlers,
+    // and log consumers observe each boundary even when the phases themselves
+    // are long synchronous loops. Untraced runs keep today's tight scheduling.
+    if (spanId) await yieldEvery(1);
   }
 
   return results;
