@@ -60,10 +60,70 @@ import type { CachedEmbedding } from './embeddings/types.js';
 import { generateAIContextFiles } from '../cli/ai-context.js';
 import { EMBEDDING_TABLE_NAME } from './lbug/schema.js';
 import { STALE_HASH_SENTINEL } from './lbug/schema.js';
+import { cleanQuarantinedWalSidecars } from './lbug/sidecar-recovery.js';
 
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
+
+export interface RunHealthRecord {
+  ok: boolean;
+  at: number;
+  mode: 'incremental' | 'full' | 'repair-fts';
+  commit?: string | null;
+  error?: string;
+  recoverable?: boolean;
+  forceRecommended?: boolean;
+}
+
+/** Failure signatures that a clean `--force` rebuild is expected to fix. */
+const RECOVERABLE_FAILURE_PATTERN =
+  /invalid utf-?8|FTS index .* (?:is inconsistent|cannot be built|hit invalid)|drop and recreate the FTS index|store is damaged|store is corrupt|\bWAL\b|checkpoint|corrupt/i;
+
+export function isRecoverableRunFailure(error: unknown): boolean {
+  const detail = error instanceof Error ? error.message : String(error);
+  return RECOVERABLE_FAILURE_PATTERN.test(detail);
+}
+
+/**
+ * Persist the outcome of the latest analyze run next to meta.json.
+ * Consumers (webapp CodeIntel status) read this to flag an index that failed
+ * after its last successful build and offer a batch `--force` repair.
+ */
+async function writeRunHealth(storagePath: string, record: RunHealthRecord): Promise<void> {
+  try {
+    await fs.mkdir(storagePath, { recursive: true });
+    const file = path.join(storagePath, 'run-health.json');
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(record, null, 2) + '\n', 'utf8');
+    await fs.rename(tmp, file);
+  } catch {
+    /* best-effort observability; never fail analyze because of it */
+  }
+}
+
+/**
+ * Remove historical WAL quarantine copies (`*.wal.corrupt.*`,
+ * `*.wal.missing-shadow.*`, `*.wal.checkpoint.unusable.*`) once an analyze
+ * run has succeeded. These files are renamed-aside failed sidecars kept for
+ * post-mortem; if they are never pruned they pile up forever and index-health
+ * checks keep surfacing them as warnings even after a healthy rebuild.
+ */
+async function cleanStaleQuarantinedWals(lbugPath: string, log: (msg: string) => void): Promise<void> {
+  try {
+    const deleted = await cleanQuarantinedWalSidecars(lbugPath);
+    if (deleted.length > 0) {
+      log(`Cleaned ${deleted.length} stale quarantined WAL sidecar(s)`);
+    }
+  } catch {
+    /* best-effort cleanup; never fail a successful analyze because of it */
+  }
+}
+
+const summarizeFailure = (error: unknown): string => {
+  const detail = error instanceof Error ? error.message : String(error);
+  return detail.length > 1600 ? `${detail.slice(0, 1600)}…` : detail;
+};
 
 export interface AnalyzeCallbacks {
   onProgress: (phase: string, percent: number, message: string) => void;
@@ -263,6 +323,7 @@ export async function runFullAnalysis(
       await initLbug(lbugPath);
       progress('fts', 85, 'Repairing search indexes...');
       await createSearchFTSIndexes({
+        allowUtf8Repair: true,
         onIndexStart: options.verbose
           ? (table, indexName) => log(`FTS: creating ${table}.${indexName}`)
           : undefined,
@@ -279,6 +340,13 @@ export async function runFullAnalysis(
         );
       }
       await ensureGitNexusIgnored(repoPath);
+      await cleanStaleQuarantinedWals(lbugPath, log);
+      await writeRunHealth(storagePath, {
+        ok: true,
+        at: Date.now(),
+        mode: 'repair-fts',
+        commit: existingMeta.lastCommit ?? null,
+      });
       progress('fts', 90, 'Search indexes ready');
       progress('done', 100, 'Done');
       return {
@@ -290,6 +358,17 @@ export async function runFullAnalysis(
         stats: existingMeta.stats ?? {},
         ftsRepairedOnly: true,
       };
+    } catch (err) {
+      await writeRunHealth(storagePath, {
+        ok: false,
+        at: Date.now(),
+        mode: 'repair-fts',
+        commit: existingMeta.lastCommit ?? null,
+        error: summarizeFailure(err),
+        recoverable: isRecoverableRunFailure(err),
+        forceRecommended: isRecoverableRunFailure(err),
+      });
+      throw err;
     } finally {
       await closeLbug().catch(() => {});
     }
@@ -357,6 +436,7 @@ export async function runFullAnalysis(
       })();
       if (!dirty) {
         await ensureGitNexusIgnored(repoPath);
+        await cleanStaleQuarantinedWals(lbugPath, log);
         return {
           // `resolveRepoIdentityRoot` collapses worktree roots to the
           // canonical repo basename (#1259) but leaves arbitrary subdirs
@@ -526,6 +606,7 @@ export async function runFullAnalysis(
   const hashDiff = isIncremental
     ? diffFileHashes(newFileHashes, existingMeta!.fileHashes)
     : undefined;
+  const runMode: RunHealthRecord['mode'] = isIncremental ? 'incremental' : 'full';
 
   // True once `incrementalInProgress` has been persisted. A failure after
   // that point leaves the graph store potentially half-written; the flag is
@@ -581,7 +662,25 @@ export async function runFullAnalysis(
     }
   }
 
-  await initLbug(lbugPath);
+  try {
+    await initLbug(lbugPath);
+  } catch (err) {
+    // Store-open failures (damaged WAL / corrupt graph store) happen before the
+    // main analyze try/catch below; record them too so the index-health surface
+    // can tell the UI that the last run failed and recommends a forced rebuild.
+    const recoverable = isRecoverableRunFailure(err);
+    await writeRunHealth(storagePath, {
+      ok: false,
+      at: Date.now(),
+      mode: runMode,
+      commit: currentCommit || null,
+      error: summarizeFailure(err),
+      recoverable,
+      forceRecommended: recoverable,
+    });
+    await closeLbug().catch(() => {});
+    throw err;
+  }
 
   // Manual WAL checkpoint driver (#1741): periodically drain the WAL
   // from JS so the un-retriable native auto-checkpoint almost never
@@ -1069,6 +1168,13 @@ export async function runFullAnalysis(
     // in-flight CHECKPOINT cannot race the `safeClose` CHECKPOINT.
     await walCheckpointDriver.stop();
     await closeLbug();
+    await cleanStaleQuarantinedWals(lbugPath, log);
+    await writeRunHealth(storagePath, {
+      ok: true,
+      at: Date.now(),
+      mode: runMode,
+      commit: currentCommit || null,
+    });
 
     progress('done', 100, 'Done');
 
@@ -1099,6 +1205,16 @@ export async function runFullAnalysis(
     } catch {
       /* swallow */
     }
+    const recoverable = isRecoverableRunFailure(err);
+    await writeRunHealth(storagePath, {
+      ok: false,
+      at: Date.now(),
+      mode: runMode,
+      commit: currentCommit || null,
+      error: summarizeFailure(err),
+      recoverable,
+      forceRecommended: recoverable,
+    });
     throw err;
   }
 }

@@ -4,6 +4,8 @@ import { FTS_INDEXES } from './fts-schema.js';
 export interface CreateSearchFTSIndexesOptions {
   onIndexStart?: (table: string, indexName: string) => void;
   onIndexReady?: (table: string, indexName: string) => void;
+  /** Only for the explicit `--repair-fts` path; regular analyze fails on corrupted rows. */
+  allowUtf8Repair?: boolean;
 }
 
 export async function createSearchFTSIndexes(
@@ -11,7 +13,9 @@ export async function createSearchFTSIndexes(
 ): Promise<void> {
   for (const { table, indexName, properties } of FTS_INDEXES) {
     options?.onIndexStart?.(table, indexName);
-    await createFTSIndex(table, indexName, [...properties]);
+    await createFTSIndex(table, indexName, [...properties], 'porter', {
+      allowUtf8Repair: options?.allowUtf8Repair,
+    });
     options?.onIndexReady?.(table, indexName);
   }
 }

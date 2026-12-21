@@ -77,11 +77,23 @@ withTestLbugDB('lbug-fts-invalid-utf8', () => {
       expect(rows[0]?.content).toContain('abc���def');
     });
 
-    it('createFTSIndex repairs invalid rows and then builds the index', async () => {
+    it('createFTSIndex fails fast on invalid rows during normal analyze (no silent repair)', async () => {
       await executeQuery(badFunctionRow(SELF_HEAL_ID));
 
       await expect(
         createFTSIndex('Function', 'function_fts_utf8_selftest', ['name', 'content']),
+      ).rejects.toThrow(/not valid UTF-8[\s\S]*--force/i);
+
+      // The damaged bytes must stay visible: only --force rebuilds the store.
+      const bytes = await readContentBytes(SELF_HEAL_ID);
+      expect(() => STRICT_UTF8.decode(bytes)).toThrow();
+    });
+
+    it('createFTSIndex repairs invalid rows only when explicitly allowed (--repair-fts)', async () => {
+      await expect(
+        createFTSIndex('Function', 'function_fts_utf8_selftest', ['name', 'content'], 'porter', {
+          allowUtf8Repair: true,
+        }),
       ).resolves.toBeUndefined();
 
       // The offending row is now valid UTF-8, not just skipped.

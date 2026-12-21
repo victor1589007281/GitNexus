@@ -16,9 +16,9 @@ import {
   UnsafeStoragePathError,
 } from '../storage/repo-manager.js';
 import {
-  cleanQuarantinedMissingShadowWals,
+  cleanQuarantinedWalSidecars,
   inspectLbugSidecars,
-  listQuarantinedMissingShadowWals,
+  listQuarantinedWalSidecars,
 } from '../core/lbug/sidecar-recovery.js';
 import { t } from './i18n/index.js';
 
@@ -38,7 +38,7 @@ export const cleanCommand = async (options?: {
 
     const lbugPath = path.join(repo.storagePath, 'lbug');
     const state = await inspectLbugSidecars(lbugPath);
-    const quarantined = await listQuarantinedMissingShadowWals(lbugPath);
+    const quarantined = await listQuarantinedWalSidecars(lbugPath);
 
     console.log(t('clean.lbugSidecars.state', { state: state.kind }));
     if (quarantined.length === 0) {
@@ -55,7 +55,7 @@ export const cleanCommand = async (options?: {
       return;
     }
 
-    const deleted = await cleanQuarantinedMissingShadowWals(lbugPath);
+    const deleted = await cleanQuarantinedWalSidecars(lbugPath);
     console.log(t('clean.lbugSidecars.deleted', { count: deleted.length }));
     return;
   }

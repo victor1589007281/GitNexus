@@ -2052,11 +2052,26 @@ const textColumnsAreValidUtf8 = async (
  * @param properties - List of properties to index (e.g., ['name', 'code'])
  * @param stemmer - Stemming algorithm (default: 'porter')
  */
+export interface CreateFTSIndexOptions {
+  /**
+   * Explicitly allow rewriting rows that contain invalid UTF-8 in place.
+   * Only the `--repair-fts` maintenance path opts in: on a normal analyze
+   * run invalid bytes in a VARCHAR mean the graph store is damaged (bad
+   * WAL recovery / interrupted write / legacy literal), and in-place
+   * replacement leaves rows with wrong content while still poisoning the
+   * FTS build. Failing fast keeps `incrementalInProgress` set so the next
+   * run (or the caller's automatic retry) performs a clean `--force`
+   * rebuild from source.
+   */
+  allowUtf8Repair?: boolean;
+}
+
 export const createFTSIndex = async (
   tableName: string,
   indexName: string,
   properties: string[],
   stemmer: string = 'porter',
+  options: CreateFTSIndexOptions = {},
 ): Promise<void> => {
   if (!conn) {
     throw new Error('LadybugDB not initialized. Call initLbug first.');
@@ -2080,6 +2095,15 @@ export const createFTSIndex = async (
   // Cypher, so the only recovery would be `analyze --force`. Repairing the
   // rows first keeps a previously good index (unchanged files!) intact.
   if (!(await textColumnsAreValidUtf8(tableName, properties))) {
+    if (!options.allowUtf8Repair) {
+      throw new Error(
+        `FTS index ${tableName}.${indexName} cannot be built: stored text in ` +
+          `[${properties.join(', ')}] is not valid UTF-8. The graph store is damaged/corrupt ` +
+          '(interrupted run, WAL recovery, or legacy data); normal analyze never repairs ' +
+          'it in place because the row content would still be wrong. ' +
+          'Run `gitnexus analyze --force` to rebuild the graph store from source.',
+      );
+    }
     const repaired = await repairInvalidUtf8Rows(tableName, properties);
     if (repaired.repaired === 0 || !(await textColumnsAreValidUtf8(tableName, properties))) {
       throw new Error(

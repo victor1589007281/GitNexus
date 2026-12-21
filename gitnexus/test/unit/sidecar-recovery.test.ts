@@ -9,7 +9,9 @@ import {
   inspectLbugSidecars,
   isPermissionRenameError,
   isReadOnlyShadowReplayError,
+  cleanQuarantinedWalSidecars,
   listQuarantinedMissingShadowWals,
+  listQuarantinedWalSidecars,
   preflightLbugSidecars,
   quarantineUnusableWalCheckpointArchive,
   renameFailureMessage,
@@ -267,6 +269,30 @@ describe('LadybugDB sidecar recovery', () => {
       const markers = source.match(/\/\/ LADYBUGDB-CONTRACT:/g) ?? [];
       expect(markers.length).toBe(2);
     });
+  });
+
+  it('lists and cleans every quarantined WAL sidecar family without touching live files', async () => {
+    await fs.writeFile(`${dbPath}.wal.corrupt.1-a`, 'corrupt');
+    await fs.writeFile(`${dbPath}.wal.missing-shadow.2-b`, 'shadow');
+    await fs.writeFile(`${dbPath}.wal.checkpoint.unusable.3-c`, 'archive');
+    await fs.writeFile(`${dbPath}.wal`, 'live-wal');
+    await fs.writeFile(`${dbPath}.shadow`, 'live-shadow');
+    await fs.writeFile(`${dbPath}.wal.checkpoint`, 'live-archive');
+    await fs.writeFile(path.join(dir, 'other.wal.corrupt.4-d'), 'other');
+
+    await expect(listQuarantinedWalSidecars(dbPath)).resolves.toEqual([
+      `${dbPath}.wal.checkpoint.unusable.3-c`,
+      `${dbPath}.wal.corrupt.1-a`,
+      `${dbPath}.wal.missing-shadow.2-b`,
+    ]);
+
+    const deleted = await cleanQuarantinedWalSidecars(dbPath);
+    expect(deleted).toHaveLength(3);
+    await expect(listQuarantinedWalSidecars(dbPath)).resolves.toEqual([]);
+    expect(await fs.readFile(`${dbPath}.wal`, 'utf8')).toBe('live-wal');
+    expect(await fs.readFile(`${dbPath}.shadow`, 'utf8')).toBe('live-shadow');
+    expect(await fs.readFile(`${dbPath}.wal.checkpoint`, 'utf8')).toBe('live-archive');
+    expect(await fs.readFile(path.join(dir, 'other.wal.corrupt.4-d'), 'utf8')).toBe('other');
   });
 
   it('lists only missing-shadow WAL quarantine files for cleanup', async () => {

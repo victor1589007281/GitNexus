@@ -370,6 +370,55 @@ export async function finalizeLbugSidecarsAfterClose(
   }
 }
 
+/**
+ * All WAL sidecars GitNexus has renamed aside as quarantined leftovers:
+ *   - `<db>.wal.corrupt.<ts>-<rand>` (reactive pool recovery)
+ *   - `<db>.wal.missing-shadow.<ts>-<rand>` (preflight / post-close cleanup)
+ *   - `<db>.wal.checkpoint.unusable.<ts>-<rand>` (rejected archived WAL)
+ *
+ * They are kept only for post-mortem. Once a fresh analyze/rebuild has
+ * succeeded they are stale diagnostic copies and must be removed — otherwise
+ * they accumulate forever and index-health checks keep flagging them even
+ * though the healthy index has long since been rebuilt.
+ */
+const WAL_QUARANTINE_MARKERS = [
+  '.wal.corrupt.',
+  '.wal.missing-shadow.',
+  '.wal.checkpoint.unusable.',
+] as const;
+
+export async function listQuarantinedWalSidecars(dbPath: string): Promise<string[]> {
+  const dir = path.dirname(dbPath);
+  const base = path.basename(dbPath);
+  let entries: string[];
+  try {
+    entries = await fs.readdir(dir);
+  } catch (err) {
+    if (missing(err)) return [];
+    throw err;
+  }
+  return entries
+    .filter((entry) =>
+      WAL_QUARANTINE_MARKERS.some((marker) => entry.startsWith(`${base}${marker}`)),
+    )
+    .map((entry) => path.join(dir, entry))
+    .sort();
+}
+
+export async function cleanQuarantinedWalSidecars(dbPath: string): Promise<string[]> {
+  const files = await listQuarantinedWalSidecars(dbPath);
+  const deleted: string[] = [];
+  for (const file of files) {
+    try {
+      await fs.unlink(file);
+      deleted.push(file);
+    } catch (err) {
+      if (!missing(err)) throw err;
+    }
+  }
+  return deleted;
+}
+
 export async function listQuarantinedMissingShadowWals(dbPath: string): Promise<string[]> {
   const dir = path.dirname(dbPath);
   const base = path.basename(dbPath);
