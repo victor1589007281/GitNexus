@@ -166,7 +166,7 @@ withTestLbugDB(
         it('deleteNodesForFile with non-existent path returns zero deleted', async () => {
           const { deleteNodesForFile } = await import('../../src/core/lbug/lbug-adapter.js');
 
-          // deleteNodesForFile has per-query try/catch, returns {deletedNodes: 0} for missing paths
+          // deleteNodesForFile ignores only missing tables; nonexistent paths match 0 rows.
           const result = await deleteNodesForFile('/absolutely/nonexistent/path/file.ts');
           expect(result).toEqual({ deletedNodes: 0 });
         });

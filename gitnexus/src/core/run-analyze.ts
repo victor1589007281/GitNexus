@@ -16,18 +16,14 @@ import { runPipelineFromRepo } from './ingestion/pipeline.js';
 import {
   initLbug,
   loadGraphToLbug,
+  replaceGraphTablesToLbug,
   getLbugStats,
   executeQuery,
   executeWithReusedStatement,
   closeLbug,
   loadCachedEmbeddings,
-  deleteNodesForFile,
-  deleteAllCommunitiesAndProcesses,
-  queryImporters,
-  dropFTSIndex,
 } from './lbug/lbug-adapter.js';
 import { createSearchFTSIndexes, verifySearchFTSIndexes } from './search/fts-indexes.js';
-import { FTS_INDEXES } from './search/fts-schema.js';
 import {
   startWalCheckpointDriver,
   type WalCheckpointDriver,
@@ -42,11 +38,6 @@ import {
   INCREMENTAL_SCHEMA_VERSION,
 } from '../storage/repo-manager.js';
 import { computeFileHashes, diffFileHashes } from '../storage/file-hash.js';
-import {
-  extractChangedSubgraph,
-  computeEffectiveWriteSet,
-} from './incremental/subgraph-extract.js';
-import { shadowCandidatesFor } from './incremental/shadow-candidates.js';
 import { loadParseCache, saveParseCache, pruneCache } from '../storage/parse-cache.js';
 import { CheckpointStore, CHECKPOINT_SCHEMA_VERSION } from '../storage/checkpoint-store.js';
 import {
@@ -80,7 +71,7 @@ export interface RunHealthRecord {
 
 /** Failure signatures that a clean `--force` rebuild is expected to fix. */
 const RECOVERABLE_FAILURE_PATTERN =
-  /invalid utf-?8|FTS index .* (?:is inconsistent|cannot be built|hit invalid)|drop and recreate the FTS index|store is damaged|store is corrupt|\bWAL\b|checkpoint|corrupt/i;
+  /invalid utf-?8|FTS index .* (?:is inconsistent|cannot be built|hit invalid)|drop and recreate the FTS index|store is damaged|store is corrupt|\bWAL\b|checkpoint|corrupt|duplicated primary key|violates the uniqueness constraint/i;
 
 export function isRecoverableRunFailure(error: unknown): boolean {
   const detail = error instanceof Error ? error.message : String(error);
@@ -105,6 +96,16 @@ export function isAutoRebuildableStoreError(error: unknown): boolean {
     return false;
   }
   if (/not valid UTF-8|invalid utf-?8|store is damaged|store is corrupt/i.test(detail)) {
+    return true;
+  }
+  // LadybugDB bulk COPY after DETACH DELETE can leave duplicate PK index
+  // entries or copy into a dirty key set. A clean rebuild from source fixes it;
+  // never trigger on generic IO errors (excluded above).
+  if (
+    /duplicated primary key|violates the uniqueness constraint|uniqueness constraint of the primary key/i.test(
+      detail,
+    )
+  ) {
     return true;
   }
   if (
@@ -612,8 +613,8 @@ async function runFullAnalysisLocked(
   // File nodes, `isIncremental` flips false and the full-rebuild path
   // wipes the DB) — loading unconditionally is cheap insurance against
   // silently dropping embeddings on a mispredicted run. The re-insert
-  // step gates itself on the actual `isIncremental` value to avoid
-  // PK-conflicts when the incremental writeback path keeps the rows.
+  // step gates itself on whether incremental writeback kept CodeEmbedding
+  // rows in place (`embeddingsPreservedInStore`) to avoid PK-conflicts.
   if (shouldLoadCache && existingMeta) {
     try {
       progress('embeddings', 0, 'Caching embeddings...');
@@ -734,11 +735,15 @@ async function runFullAnalysisLocked(
 
   // Bounded store-repair loop: attempt 0 uses incremental writeback when eligible;
   // if the store or half-built FTS is damaged (invalid UTF-8 bytes, `0_` orphan
-  // tables, inconsistent FTS, WAL checksum damage) it wipes the DB files under
-  // the exclusive write lock and retries ONCE as a clean full rebuild from the
-  // already-computed pipeline graph — in the same run, without manual --force.
+  // tables, inconsistent FTS, WAL checksum damage, duplicate primary keys) it
+  // wipes the DB files under the exclusive write lock and retries ONCE as a clean
+  // full rebuild from the already-computed pipeline graph — in the same run,
+  // without manual --force. Capped strictly at 1 retry (dbAttempt 0 then 1).
   // Driver runs only inside the per-attempt loop below (stopped in its finally).
   const walCheckpointDriver: WalCheckpointDriver = { stop: async () => {} } as WalCheckpointDriver;
+  // True when incremental writeback recreated code tables while keeping
+  // CodeEmbedding rows in place — cached embeddings do not need re-inserting.
+  let embeddingsPreservedInStore = false;
   try {
     for (let dbAttempt = 0; dbAttempt < 2; dbAttempt++) {
       let attemptDriver: WalCheckpointDriver | null = null;
@@ -748,7 +753,7 @@ async function runFullAnalysisLocked(
             `Incremental: changed=${hashDiff.changed.length}, ` +
               `added=${hashDiff.added.length}, ` +
               `deleted=${hashDiff.deleted.length} ` +
-              `(skipping wipe + ${allFilePaths.length - hashDiff.toWrite.length} unchanged file rows preserved)`,
+              `(rewriting graph tables from full pipeline graph; embeddings preserved)`,
           );
           await saveMeta(storagePath, {
             ...existingMeta!,
@@ -760,6 +765,7 @@ async function runFullAnalysisLocked(
           });
           incrementalWriteStarted = true;
         } else {
+          embeddingsPreservedInStore = false;
           await closeLbug();
           // Mark dirty BEFORE wiping/opening so a SIGKILL mid-full-rebuild is
           // also auto-recovered by the next plain `gitnexus analyze`.
@@ -799,168 +805,44 @@ async function runFullAnalysisLocked(
         let lbugMsgCount = 0;
         if (isIncremental && hashDiff) {
           // ── Incremental DB writeback ───────────────────────────────────
-          // 0. Expand the writable set with transitive importers of
-          //    changed/deleted files (bounded BFS).
+          // LadybugDB 0.18.2 corrupts string columns read by sequential
+          // SCAN_NODE_TABLE scans when bulk `COPY` runs after `DETACH DELETE`.
+          // Point lookups by PK still succeed, which hides the corruption:
+          // `WHERE n.filePath = ...` scans `""` for affected rows and misses
+          // them on the next `deleteNodesForFile`, and writeback then fails
+          // with `Found duplicated primary key value ...` (or reads torn data).
           //
-          //    Reason (Bugbot/Claude review on PR #1479): when a barrel /
-          //    re-export file C changes, cross-file resolution may update
-          //    CALLS edges between two unchanged files A and B (A imports
-          //    from C, C re-exports something from B). Those refined edges
-          //    live in `ctx.graph` but would be excluded from the subgraph
-          //    if neither endpoint is in the changed set. To catch this,
-          //    files that imported (directly OR transitively, through
-          //    other unchanged intermediaries) any changed file get pulled
-          //    into the writable set so their rows are deleted + rewritten
-          //    against the refined edges.
-          //
-          //    BFS bound: MAX_IMPORTER_BFS_DEPTH. Practically sized to
-          //    catch nested barrel chains (e.g. `index.ts → submodule/index.ts
-          //    → submodule/impl.ts`) without ballooning into a near-full-
-          //    rebuild on monorepos with deep re-export pyramids. Beyond
-          //    this depth, the "incremental ≡ full-rebuild" invariant is
-          //    self-acknowledged as best-effort; `--force` remains the
-          //    escape hatch documented in GUARDRAILS.md.
-          //
-          //    `queryImporters` reads `IMPORTS` from the pre-pipeline DB
-          //    state, so the result is "files that USED TO import the
-          //    target" — exactly the set whose previously-stored edges may
-          //    no longer match what cross-file resolution produces this run.
-          const MAX_IMPORTER_BFS_DEPTH = 4;
-          const writableFiles = new Set<string>(hashDiff.toWrite);
-          const directlyChangedCount = writableFiles.size;
-
-          // Shadow-seed: for ADDED files, queryImporters returns 0 (the new
-          // file has no IMPORTS rows in the pre-pipeline DB yet). But pre-
-          // existing unchanged files may have IMPORTS edges whose module-
-          // resolution claim the newcomer can steal under standard JS/TS
-          // resolution (Bugbot review on PR #1479). For each added file we
-          // derive the shadow candidates and, if the candidate was a known
-          // file in the prior meta, seed it into the BFS frontier so its
-          // importers — surfaced via queryImporters — get their CALLS edges
-          // re-resolved against the new file. See shadow-candidates.ts for
-          // the full pattern catalogue.
-          const priorFileSet = new Set<string>(
-            existingMeta?.fileHashes ? Object.keys(existingMeta.fileHashes) : [],
+          // Fix at the storage boundary: drop and recreate the code node/rel
+          // tables inside the current DB file (fresh node groups + fresh PK
+          // hash indexes, no post-DETACH DELETE pages) and bulk-COPY the FULL
+          // already-computed pipeline graph into those empty tables.
+          //   - No `DETACH DELETE` is needed before `COPY`, so delete/write
+          //     set asymmetry and unchanged-importer PK collisions are
+          //     eliminated by construction.
+          //   - The full graph is already in memory (parsed once by the
+          //     pipeline above), so CSV+COPY into empty tables takes ~2.5s on
+          //     a 60k-node/80k-edge graph — far cheaper than re-parsing and
+          //     comparable to the old subgraph delete+COPY+FTS pass.
+          //   - Cross-file edges, transitive importers, shadow imports, and
+          //     Leiden communities are all exact from `ctx.graph`.
+          //   - `CodeEmbedding` and its vector index are left untouched so
+          //     cached embeddings remain valid without PK conflicts.
+          //     `replaceGraphTablesToLbug` also drops existing FTS indexes before
+          //     dropping tables so Phase 3 rebuilds FTS from clean columns.
+          await replaceGraphTablesToLbug(
+            pipelineResult.graph,
+            pipelineResult.repoPath,
+            storagePath,
+            (msg) => {
+              lbugMsgCount++;
+              const pct = Math.min(84, 65 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 19));
+              progress('lbug', pct, msg);
+            },
+            { clearEmbeddings: options.dropEmbeddings },
           );
-          const shadowSeed: string[] = [];
-          for (const added of hashDiff.added) {
-            for (const cand of shadowCandidatesFor(added)) {
-              if (priorFileSet.has(cand) && !writableFiles.has(cand)) {
-                shadowSeed.push(cand);
-              }
-            }
+          if (!options.dropEmbeddings) {
+            embeddingsPreservedInStore = true;
           }
-
-          {
-            let frontier: string[] = [...hashDiff.toWrite, ...hashDiff.deleted, ...shadowSeed];
-            for (let depth = 0; depth < MAX_IMPORTER_BFS_DEPTH && frontier.length > 0; depth++) {
-              const nextFrontier: string[] = [];
-              for (const f of frontier) {
-                try {
-                  const importers = await queryImporters(f);
-                  for (const i of importers) {
-                    if (!writableFiles.has(i)) {
-                      writableFiles.add(i);
-                      nextFrontier.push(i);
-                    }
-                  }
-                } catch {
-                  /* per-file importer query failure → skip; correctness degrades on
-                       that branch, but DB stays writable. */
-                }
-              }
-              frontier = nextFrontier;
-            }
-          }
-          const importerExpansion = writableFiles.size - directlyChangedCount;
-          if (importerExpansion > 0) {
-            log(
-              `Incremental: +${importerExpansion} importer(s) added to writable set ` +
-                `(BFS depth ≤ ${MAX_IMPORTER_BFS_DEPTH}` +
-                (shadowSeed.length > 0 ? `, ${shadowSeed.length} shadow-seed(s)` : '') +
-                `)`,
-            );
-          }
-
-          // 1. Compute the EFFECTIVE write-set (Finding 1). Two layers,
-          //    composed:
-          //      (a) `writableFiles` — toWrite ∪ transitive importers of
-          //          changed/deleted files (the bounded BFS above, reading
-          //          IMPORTS from the pre-pipeline DB).
-          //      (b) `computeEffectiveWriteSet` — walks the NEW graph's
-          //          edges and pulls in any unchanged-side file that sits
-          //          on a writable-boundary-crossing edge (catches refined
-          //          cross-file CALLS edges that the pre-run DB couldn't
-          //          predict, e.g. a barrel re-export shifting `foo` from
-          //          B to D).
-          //    The composed set is the input to BOTH deleteNodesForFile
-          //    and extractChangedSubgraph — asymmetry between the two would
-          //    leave stale rows or PK-conflict at COPY time.
-          const effectiveWriteSet = computeEffectiveWriteSet(pipelineResult.graph, writableFiles);
-          // Deduped: deleted entries may already appear via importer-BFS
-          // expansion (queryImporters can return a now-deleted path), which
-          // would otherwise call deleteNodesForFile twice for the same file
-          // (Bugbot LOW finding on PR #1479).
-          const filesToDelete = [...new Set([...effectiveWriteSet, ...hashDiff.deleted])];
-
-          // ── Drop every FTS index before the first destructive write ────
-          //
-          //    Why: the writeback below mutates node tables directly
-          //    (`DETACH DELETE` for rewritten/dropped files, `COPY` for the
-          //    changed subgraph) and LadybugDB does not maintain the FTS
-          //    index across those writes. The index keeps documents for rows
-          //    that no longer exist, so the *next* incremental run dies on
-          //    its first delete with:
-          //      FTS index 'function_fts' is inconsistent:
-          //      document for node offset N is missing during delete
-          //    which the CLI wrapper surfaces as a bare `exit status 1`.
-          //    Dropping the indexes makes the rebuild right after the load
-          //    (createSearchFTSIndexes, phase 3) start from a consistent
-          //    state, so the corruption never accumulates.
-          //
-          //    Placement: as late as possible — the pipeline and the
-          //    importer BFS above still read from a working index, and the
-          //    window with no FTS is limited to deletes + subgraph load.
-          //    `initLbug` already loaded the FTS extension on this writable
-          //    connection; DROP_FTS_INDEX is a no-op for a missing index.
-          //    Cost (measured, 5 indexes): 0.1s to drop; the rebuild is
-          //    ~14s on a 250k-node repo / ~22s on the 865k-node linux
-          //    index, i.e. the same work a full rebuild already pays once.
-          for (const { table, indexName } of FTS_INDEXES) {
-            await dropFTSIndex(table, indexName);
-          }
-
-          for (let i = 0; i < filesToDelete.length; i++) {
-            const f = filesToDelete[i];
-            try {
-              await deleteNodesForFile(f);
-            } catch (e) {
-              if (isAutoRebuildableStoreError(e) || /invalid utf-?8/i.test(String(e))) throw e;
-              /* file may not have rows (e.g. an unparseable file) — fine */
-            }
-            if (i % 20 === 0) {
-              progress(
-                'lbug',
-                62,
-                `Removing rows for changed files (${i}/${filesToDelete.length})...`,
-              );
-            }
-          }
-          // 2. Drop graph-wide nodes (Community, Process). They'll be re-inserted
-          //    from the fresh pipeline output below. Required for the
-          //    "Leiden runs on the FULL graph" correctness invariant.
-          await deleteAllCommunitiesAndProcesses();
-
-          // 3. Extract the changed subgraph from the FULL ctx.graph and write
-          //    only that. Unchanged-file rows in the DB stay untouched. Pass
-          //    the SAME effectiveWriteSet so the subgraph and the deletes
-          //    cover identical files (asymmetry would silently corrupt).
-          const subgraph = extractChangedSubgraph(pipelineResult.graph, effectiveWriteSet);
-          await loadGraphToLbug(subgraph, pipelineResult.repoPath, storagePath, (msg) => {
-            lbugMsgCount++;
-            const pct = Math.min(84, 65 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 19));
-            progress('lbug', pct, msg);
-          });
         } else {
           // ── Full rebuild ───────────────────────────────────────────────
           await loadGraphToLbug(
@@ -1008,6 +890,7 @@ async function runFullAnalysisLocked(
           hashDiff = undefined;
           runMode = 'full';
           incrementalWriteStarted = false;
+          embeddingsPreservedInStore = false;
           options = { ...options, force: true };
           continue;
         }
@@ -1021,20 +904,16 @@ async function runFullAnalysisLocked(
     }
 
     // ── Phase 3.5: Re-insert cached embeddings ────────────────────────
-    // Runs on BOTH the full-rebuild path and the incremental path:
-    //   - Full rebuild: DB was wiped, every cached row needs to come back.
-    //   - Incremental:  changed-file rows were just deleted by
-    //                   deleteNodesForFile (which cascades to their
-    //                   embedding rows) — so their cached vectors need
-    //                   to come back too. Unchanged-file rows still
-    //                   exist; re-inserting their cached vectors would
-    //                   PK-conflict, but the per-batch try/catch below
-    //                   silently ignores those (matches the existing
-    //                   "some may fail if node was removed, that's
-    //                   fine" semantics). Bugbot review on PR #1479
-    //                   flagged that gating this on `!isIncremental`
-    //                   silently lost changed-file embeddings.
-    if (cachedEmbeddings.length > 0) {
+    // Runs when CodeEmbedding rows were wiped with the DB files:
+    //   - Full rebuild (explicit or auto store-repair retry): DB files were
+    //     wiped, so every cached row must come back (`embeddingsPreservedInStore`
+    //     is false there).
+    //   - Incremental table-replace (`--drop-embeddings`): cachedEmbeddings is
+    //     empty, so this is a no-op anyway.
+    // Incremental table-replace with preserved embeddings (`CodeEmbedding`
+    // kept intact) skips this block so we never re-CREATE existing embedding
+    // PKs (which previously threw mid-batch and silently skipped later rows).
+    if (cachedEmbeddings.length > 0 && !embeddingsPreservedInStore) {
       const cachedDims = cachedEmbeddings[0].embedding.length;
       const { EMBEDDING_DIMS } = await import('./lbug/schema.js');
       if (cachedDims !== EMBEDDING_DIMS) {

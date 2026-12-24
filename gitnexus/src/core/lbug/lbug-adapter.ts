@@ -11,11 +11,14 @@ import { KnowledgeGraph } from '../graph/types.js';
 import {
   NODE_TABLES,
   REL_TABLE_NAME,
+  NODE_SCHEMA_QUERIES,
+  REL_SCHEMA_QUERIES,
   SCHEMA_QUERIES,
   EMBEDDING_TABLE_NAME,
   STALE_HASH_SENTINEL,
   NodeTableName,
 } from './schema.js';
+import { FTS_INDEXES } from '../search/fts-schema.js';
 import { streamAllCSVsToDisk, sanitizeUTF8 } from './csv-generator.js';
 import type { CachedEmbedding } from '../embeddings/types.js';
 import { extensionManager, type ExtensionEnsureOptions } from './extension-loader.js';
@@ -1033,6 +1036,95 @@ export const loadGraphToLbug = async (
   }
 };
 
+/**
+ * Narrow missing-table matcher for DROP / legacy-schema compatibility paths.
+ * Never swallow generic binder/IO/write errors under this predicate.
+ */
+export const isMissingTableError = (error: unknown): boolean => {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /\btable\b[^\n]*\bdoes not exist\b/i.test(msg);
+};
+
+/**
+ * Replace every code node table and CodeRelation with freshly created empty
+ * tables in the currently open DB file and bulk-COPY `graph` into them.
+ *
+ * Why not `deleteNodesForFile` + `loadGraphToLbug` on the existing tables?
+ * In LadybugDB 0.18.2, bulk `COPY` after `DETACH DELETE` corrupts string column
+ * data read by sequential `SCAN_NODE_TABLE` scans (while the PK hash index and
+ * point lookups still work). Corrupted rows scan with `filePath = ''`, so
+ * `WHERE n.filePath = ...` and subsequent `deleteNodesForFile` calls silently
+ * miss them — and the next writeback dies with
+ * `Found duplicated primary key value ...`.
+ *
+ * Dropping and recreating the tables destroys the dirty node groups and the
+ * old PK hash indexes outright; `COPY` into brand-new empty tables is the
+ * exact same path a full rebuild uses. The caller passes the FULL pipeline
+ * `graph` (already computed in memory), so cross-file edges and importer
+ * boundaries are exact by construction.
+ *
+ * `CodeEmbedding` is intentionally NOT dropped: it is a standalone table keyed
+ * by string `nodeId` with no FK to code node tables, so keeping it preserves
+ * unchanged embeddings and its vector index (pass `clearEmbeddings: true` to
+ * explicitly wipe embeddings rows when `--drop-embeddings` was requested).
+ */
+export const replaceGraphTablesToLbug = async (
+  graph: KnowledgeGraph,
+  repoPath: string,
+  storagePath: string,
+  onProgress?: LbugProgressCallback,
+  options?: { clearEmbeddings?: boolean },
+) => {
+  if (!conn) {
+    throw new Error('LadybugDB not initialized. Call initLbug first.');
+  }
+
+  const log = onProgress || (() => {});
+
+  await withConnLock(async () => {
+    // Drop FTS indexes before dropping tables so LadybugDB's FTS metadata and
+    // internal `0_...` tables cannot be orphaned under a live table handle.
+    for (const { table, indexName } of FTS_INDEXES) {
+      await dropFTSIndex(table, indexName);
+    }
+
+    log('Dropping existing graph tables for clean writeback...');
+    try {
+      await queryAndDrain(conn!, `DROP TABLE ${REL_TABLE_NAME}`);
+    } catch (e) {
+      if (!isMissingTableError(e)) {
+        const msg = e instanceof Error ? e.message : String(e);
+        logger.error(`Failed to drop ${REL_TABLE_NAME}: ${msg}`);
+        throw e;
+      }
+    }
+
+    for (const tableName of NODE_TABLES) {
+      try {
+        await queryAndDrain(conn!, `DROP TABLE ${escapeTableName(tableName)}`);
+      } catch (e) {
+        if (!isMissingTableError(e)) {
+          const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`Failed to drop node table ${tableName}: ${msg}`);
+          throw e;
+        }
+      }
+    }
+
+    // Recreate via `conn.query` (queryAndDrain), NOT `prepare`: LadybugDB DDL
+    // cannot run through the prepared-statement path.
+    for (const ddl of [...NODE_SCHEMA_QUERIES, ...REL_SCHEMA_QUERIES]) {
+      await queryAndDrain(conn!, ddl);
+    }
+
+    if (options?.clearEmbeddings) {
+      await queryAndDrain(conn!, `MATCH (e:${EMBEDDING_TABLE_NAME}) DETACH DELETE e`);
+    }
+  });
+
+  return loadGraphToLbug(graph, repoPath, storagePath, onProgress);
+};
+
 // LadybugDB default ESCAPE is '\' (backslash), but our CSV uses RFC 4180 escaping ("" for literal quotes).
 // Source code content is full of backslashes which confuse the auto-detection.
 // We MUST explicitly set ESCAPE='"' to use RFC 4180 escaping, and disable auto_detect to prevent
@@ -1778,20 +1870,33 @@ export const deleteNodesForFile = async (
             deletedNodes += count;
           }
         } catch (e) {
-          if (isInvalidUtf8Error(e)) throw e;
-          // Some tables may not support this query, skip
+          if (isMissingTableError(e)) continue; // table absent on older schema DBs
+          // Never swallow DETACH DELETE failures: a partial delete followed by
+          // a write of the same node IDs is what produces duplicate PKs and
+          // silently divergent graphs. Surface loudly and abort.
+          const msg = e instanceof Error ? e.message : String(e);
+          logger.error(`deleteNodesForFile(${filePath}) failed on ${tableName}: ${msg}`);
+          throw new Error(`deleteNodesForFile(${filePath}) failed on ${tableName}: ${msg}`, {
+            cause: e,
+          });
         }
       }
 
-      // Also delete any embeddings for nodes in this file
+      // Also delete any embeddings for nodes in this file. Embedding nodeIds
+      // are full node IDs (e.g. `Function:src/a.ts:fn`, `File:src/a.ts`), not
+      // bare file paths — match segment boundaries rather than bare STARTS WITH.
       try {
         await queryAndDrain(
           targetConn!,
-          `MATCH (e:${EMBEDDING_TABLE_NAME}) WHERE e.nodeId STARTS WITH '${escapedPath}' DELETE e`,
+          `MATCH (e:${EMBEDDING_TABLE_NAME}) WHERE e.nodeId ENDS WITH ':${escapedPath}' OR e.nodeId CONTAINS ':${escapedPath}:' OR e.nodeId STARTS WITH '${escapedPath}:' DELETE e`,
         );
       } catch (e) {
-        if (isInvalidUtf8Error(e)) throw e;
-        // Embedding table may not exist or nodeId format may differ
+        if (isMissingTableError(e)) return { deletedNodes };
+        const msg = e instanceof Error ? e.message : String(e);
+        logger.error(`deleteNodesForFile(${filePath}) failed deleting embeddings: ${msg}`);
+        throw new Error(`deleteNodesForFile(${filePath}) failed deleting embeddings: ${msg}`, {
+          cause: e,
+        });
       }
 
       return { deletedNodes };
@@ -1844,8 +1949,10 @@ export const queryImporters = async (targetFilePath: string): Promise<string[]> 
       }
       return out;
     } catch (e) {
-      if (isInvalidUtf8Error(e)) throw e;
-      return [];
+      if (isMissingTableError(e)) return []; // CodeRelation absent on legacy/empty DB
+      const msg = e instanceof Error ? e.message : String(e);
+      logger.error(`queryImporters(${targetFilePath}) failed: ${msg}`);
+      throw e;
     }
   });
 };
@@ -1875,8 +1982,10 @@ export const deleteAllCommunitiesAndProcesses = async (): Promise<{
           nodesDeleted += count;
         }
       } catch (e) {
-        if (isInvalidUtf8Error(e)) throw e;
-        // Table may not exist yet on a freshly-initialized DB — fine.
+        if (isMissingTableError(e)) continue; // table absent on legacy DB
+        const msg = e instanceof Error ? e.message : String(e);
+        logger.error(`deleteAllCommunitiesAndProcesses failed on ${label}: ${msg}`);
+        throw e;
       }
     }
     return { nodesDeleted };
