@@ -197,6 +197,8 @@ export interface StreamedCSVResult {
   nodeFiles: Map<NodeTableName, { csvPath: string; rows: number }>;
   relCsvPath: string;
   relRows: number;
+  /** 实际写入节点 CSV 的 id -> 目标表标签（未落盘/被跳过的标签节点不在其中，供关系端点严格过滤）。 */
+  nodeTableById: Map<string, string>;
 }
 
 /**
@@ -318,12 +320,14 @@ export const streamAllCSVsToDisk = async (
   // all symbol types (Class, Method, Function, etc.), not just File nodes.
   // A single Set covering every label prevents PK violations on COPY.
   const seenNodeIds = new Set<string>();
+  const nodeTableById = new Map<string, string>();
 
   // --- SINGLE PASS over all nodes ---
   for (const node of graph.iterNodes()) {
     if (seenNodeIds.has(node.id)) continue;
     seenNodeIds.add(node.id);
 
+    let writtenTable: string | null = null;
     switch (node.label) {
       case 'File': {
         const content = await extractContent(node, contentCache);
@@ -335,6 +339,7 @@ export const streamAllCSVsToDisk = async (
             escapeCSVField(content),
           ].join(','),
         );
+        writtenTable = 'File';
         break;
       }
       case 'Folder':
@@ -345,6 +350,7 @@ export const streamAllCSVsToDisk = async (
             escapeCSVField(node.properties.filePath || ''),
           ].join(','),
         );
+        writtenTable = 'Folder';
         break;
       case 'Community': {
         const keywords = node.properties.keywords || [];
@@ -364,6 +370,7 @@ export const streamAllCSVsToDisk = async (
             escapeCSVNumber(node.properties.symbolCount, 0),
           ].join(','),
         );
+        writtenTable = 'Community';
         break;
       }
       case 'Process': {
@@ -381,6 +388,7 @@ export const streamAllCSVsToDisk = async (
             escapeCSVField(node.properties.terminalId || ''),
           ].join(','),
         );
+        writtenTable = 'Process';
         break;
       }
       case 'Method': {
@@ -399,6 +407,7 @@ export const streamAllCSVsToDisk = async (
             escapeCSVField(node.properties.returnType || ''),
           ].join(','),
         );
+        writtenTable = 'Method';
         break;
       }
       case 'Section': {
@@ -415,6 +424,7 @@ export const streamAllCSVsToDisk = async (
             escapeCSVField(node.properties.description || ''),
           ].join(','),
         );
+        writtenTable = 'Section';
         break;
       }
       case 'Route': {
@@ -436,6 +446,7 @@ export const streamAllCSVsToDisk = async (
             escapeCSVField(middlewareStr),
           ].join(','),
         );
+        writtenTable = 'Route';
         break;
       }
       case 'Tool':
@@ -447,11 +458,13 @@ export const streamAllCSVsToDisk = async (
             escapeCSVField(node.properties.description || ''),
           ].join(','),
         );
+        writtenTable = 'Tool';
         break;
       default: {
         // Code element nodes (Function, Class, Interface, CodeElement)
         const writer = codeWriterMap[node.label];
         if (writer) {
+          writtenTable = node.label;
           const content = await extractContent(node, contentCache);
           await writer.addRow(
             [
@@ -469,6 +482,7 @@ export const streamAllCSVsToDisk = async (
           // Multi-language node types (Struct, Impl, Trait, Macro, etc.)
           const mlWriter = multiLangWriters.get(node.label);
           if (mlWriter) {
+            writtenTable = node.label;
             const content = await extractContent(node, contentCache);
             await mlWriter.addRow(
               [
@@ -489,6 +503,7 @@ export const streamAllCSVsToDisk = async (
         break;
       }
     }
+    if (writtenTable) nodeTableById.set(node.id, writtenTable);
   }
 
   // Finish all node writers
@@ -557,5 +572,5 @@ export const streamAllCSVsToDisk = async (
   // Restore original process listener limit
   process.setMaxListeners(prevMax);
 
-  return { nodeFiles, relCsvPath, relRows: relWriter.rows };
+  return { nodeFiles, relCsvPath, relRows: relWriter.rows, nodeTableById };
 };

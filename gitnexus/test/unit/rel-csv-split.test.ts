@@ -321,4 +321,33 @@ describe('RELATION_VALID_PAIRS from-to filter', () => {
     expect(result.relsByPairMeta.has('Folder|Const')).toBe(false);
     expect(streams.length).toBe(2);
   });
+
+  it('drops dangling/missing endpoint nodes and uses actual written table labels over id prefixes', async () => {
+    const validTables = new Set(['Const', 'Method', 'Class']);
+    const nodeTableById = new Map([
+      ['Class:ABC', 'Const'], // node id prefix says Class, actual written table is Const
+      ['Method:m1', 'Method'],
+    ]);
+    const csvPath = writeCsv([
+      HEADER,
+      csvLine('Class:ABC', 'Method:m1'), // undeclared Const? No: Const->Method IS declared -> kept under Const|Method
+      csvLine('Class:MISSING', 'Method:m1'), // missing endpoint -> skipped, never reaches COPY
+      csvLine('Method:m1', 'Class:ABC'), // Method->Const is undeclared -> skipped by pair filter
+    ]);
+
+    const streams: MockWriteStream[] = [];
+    const result = await splitRelCsvByLabelPair(
+      csvPath,
+      tmpDir,
+      validTables,
+      getNodeLabel,
+      mockFactory(streams),
+      { validRelPairs: RELATION_VALID_PAIRS, nodeTableById },
+    );
+
+    expect(result.skippedMissingEndpoints).toBe(1);
+    expect(result.totalValidRels).toBe(1);
+    expect(result.relsByPairMeta.get('Const|Method')?.rows).toBe(1);
+    expect(result.relsByPairMeta.has('Class|Method')).toBe(false);
+  });
 });

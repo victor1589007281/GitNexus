@@ -95,6 +95,8 @@ export interface RelCsvSplitResult {
   totalValidRels: number;
   /** 因不在 RELATION_SCHEMA 声明的 from-to 对而被跳过的关系计数（key 为 `From|To`）。 */
   skippedPairCounts: Record<string, number>;
+  /** 因源或目标节点未写入节点表而被跳过的关系条数。 */
+  skippedMissingEndpoints: number;
 }
 
 /**
@@ -119,12 +121,16 @@ export const splitRelCsvByLabelPair = async (
   validTables: Set<string>,
   getNodeLabel: (id: string) => string,
   wsFactory: WriteStreamFactory = (p) => createWriteStream(p, 'utf-8'),
-  opts?: { validRelPairs?: ReadonlySet<string> },
+  opts?: {
+    validRelPairs?: ReadonlySet<string>;
+    nodeTableById?: ReadonlyMap<string, string>;
+  },
 ): Promise<RelCsvSplitResult> => {
   let relHeader = '';
   const relsByPairMeta = new Map<string, { csvPath: string; rows: number }>();
   const pairWriteStreams = new Map<string, import('fs').WriteStream>();
   const skippedPairCounts: Record<string, number> = {};
+  let skippedMissingEndpoints = 0;
   let skippedRels = 0;
   let totalValidRels = 0;
 
@@ -162,8 +168,22 @@ export const splitRelCsvByLabelPair = async (
         skippedRels++;
         continue;
       }
-      const fromLabel = getNodeLabel(match[1]);
-      const toLabel = getNodeLabel(match[2]);
+      let fromLabel: string;
+      let toLabel: string;
+      if (opts?.nodeTableById) {
+        const ft = opts.nodeTableById.get(match[1]);
+        const tt = opts.nodeTableById.get(match[2]);
+        if (!ft || !tt) {
+          skippedRels++;
+          skippedMissingEndpoints++;
+          continue;
+        }
+        fromLabel = ft;
+        toLabel = tt;
+      } else {
+        fromLabel = getNodeLabel(match[1]);
+        toLabel = getNodeLabel(match[2]);
+      }
       if (!validTables.has(fromLabel) || !validTables.has(toLabel)) {
         skippedRels++;
         continue;
@@ -215,6 +235,7 @@ export const splitRelCsvByLabelPair = async (
     skippedRels,
     totalValidRels,
     skippedPairCounts,
+    skippedMissingEndpoints,
   };
 };
 
@@ -1000,6 +1021,7 @@ export const loadGraphToLbug = async (
       skippedRels,
       totalValidRels,
       skippedPairCounts,
+      skippedMissingEndpoints,
     } = await splitRelCsvByLabelPair(
       csvResult.relCsvPath,
       csvDir,
@@ -1008,6 +1030,7 @@ export const loadGraphToLbug = async (
       undefined,
       {
         validRelPairs: RELATION_VALID_PAIRS,
+        nodeTableById: csvResult.nodeTableById,
       },
     );
 
@@ -1023,6 +1046,12 @@ export const loadGraphToLbug = async (
 
     const insertedRels = totalValidRels;
     const warnings: string[] = [];
+    if (skippedMissingEndpoints > 0) {
+      const epWarn = `Skipped ${skippedMissingEndpoints} relationship(s) whose endpoints are not present in node tables`;
+      logger.warn(epWarn);
+      log(epWarn);
+      warnings.push(epWarn);
+    }
     const skippedPairEntries = Object.entries(skippedPairCounts);
     if (skippedPairEntries.length > 0) {
       const summary = skippedPairEntries
