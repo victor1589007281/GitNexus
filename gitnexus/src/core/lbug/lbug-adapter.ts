@@ -13,6 +13,7 @@ import {
   REL_TABLE_NAME,
   NODE_SCHEMA_QUERIES,
   REL_SCHEMA_QUERIES,
+  RELATION_VALID_PAIRS,
   SCHEMA_QUERIES,
   EMBEDDING_TABLE_NAME,
   STALE_HASH_SENTINEL,
@@ -92,6 +93,8 @@ export interface RelCsvSplitResult {
   pairWriteStreams: Map<string, import('fs').WriteStream>;
   skippedRels: number;
   totalValidRels: number;
+  /** 因不在 RELATION_SCHEMA 声明的 from-to 对而被跳过的关系计数（key 为 `From|To`）。 */
+  skippedPairCounts: Record<string, number>;
 }
 
 /**
@@ -107,6 +110,8 @@ export interface RelCsvSplitResult {
  * @param validTables   Set of valid node table names
  * @param getNodeLabel  Function to extract the label from a node ID
  * @param wsFactory     Optional WriteStream factory (defaults to fs.createWriteStream)
+ * @param opts          可选 validRelPairs：若提供，过滤掉未在 CodeRelation DDL 中声明的 (from,to) 对，
+ *                      防止 LadybugDB COPY 阶段抛 binder `does not contain X-Y from-to pair` 拖垮全量索引。
  */
 export const splitRelCsvByLabelPair = async (
   csvPath: string,
@@ -114,10 +119,12 @@ export const splitRelCsvByLabelPair = async (
   validTables: Set<string>,
   getNodeLabel: (id: string) => string,
   wsFactory: WriteStreamFactory = (p) => createWriteStream(p, 'utf-8'),
+  opts?: { validRelPairs?: ReadonlySet<string> },
 ): Promise<RelCsvSplitResult> => {
   let relHeader = '';
   const relsByPairMeta = new Map<string, { csvPath: string; rows: number }>();
   const pairWriteStreams = new Map<string, import('fs').WriteStream>();
+  const skippedPairCounts: Record<string, number> = {};
   let skippedRels = 0;
   let totalValidRels = 0;
 
@@ -163,6 +170,11 @@ export const splitRelCsvByLabelPair = async (
       }
 
       const pairKey = `${fromLabel}|${toLabel}`;
+      if (opts?.validRelPairs && !opts.validRelPairs.has(pairKey)) {
+        skippedRels++;
+        skippedPairCounts[pairKey] = (skippedPairCounts[pairKey] || 0) + 1;
+        continue;
+      }
       let ws = pairWriteStreams.get(pairKey);
       if (!ws) {
         const pairCsvPath = path.join(csvDir, `rel_${fromLabel}_${toLabel}.csv`);
@@ -196,7 +208,14 @@ export const splitRelCsvByLabelPair = async (
     await finished(inputStream).catch(() => {});
   }
 
-  return { relHeader, relsByPairMeta, pairWriteStreams, skippedRels, totalValidRels };
+  return {
+    relHeader,
+    relsByPairMeta,
+    pairWriteStreams,
+    skippedRels,
+    totalValidRels,
+    skippedPairCounts,
+  };
 };
 
 let db: lbug.Database | null = null;
@@ -980,7 +999,17 @@ export const loadGraphToLbug = async (
       pairWriteStreams,
       skippedRels,
       totalValidRels,
-    } = await splitRelCsvByLabelPair(csvResult.relCsvPath, csvDir, validTables, getNodeLabel);
+      skippedPairCounts,
+    } = await splitRelCsvByLabelPair(
+      csvResult.relCsvPath,
+      csvDir,
+      validTables,
+      getNodeLabel,
+      undefined,
+      {
+        validRelPairs: RELATION_VALID_PAIRS,
+      },
+    );
 
     // Close all per-pair write streams before COPY. `stream/promises.finished`
     // resolves on the stream's 'finish' event and rejects on 'error' — replaces
@@ -994,6 +1023,18 @@ export const loadGraphToLbug = async (
 
     const insertedRels = totalValidRels;
     const warnings: string[] = [];
+    const skippedPairEntries = Object.entries(skippedPairCounts);
+    if (skippedPairEntries.length > 0) {
+      const summary = skippedPairEntries
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 20)
+        .map(([k, n]) => `${k.replace('|', '->')} (${n})`)
+        .join(', ');
+      const warnText = `Skipped ${skippedPairEntries.reduce((sum, [, n]) => sum + n, 0)} relationship(s) with undeclared CodeRelation from-to pairs: ${summary}`;
+      logger.warn(warnText);
+      log(warnText);
+      warnings.push(warnText);
+    }
     if (insertedRels > 0) {
       log(`Loading edges: ${insertedRels.toLocaleString()} across ${relsByPairMeta.size} types`);
 

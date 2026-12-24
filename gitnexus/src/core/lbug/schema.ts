@@ -377,6 +377,20 @@ CREATE REL TABLE ${REL_TABLE_NAME} (
   FROM \`TypeAlias\` TO \`Trait\`,
   FROM \`TypeAlias\` TO Class,
   FROM \`Const\` TO Community,
+  FROM \`Const\` TO Method,
+  FROM \`Const\` TO Function,
+  FROM \`Const\` TO Property,
+  FROM \`Const\` TO Class,
+  FROM \`Const\` TO Interface,
+  FROM \`Static\` TO Method,
+  FROM \`Static\` TO Function,
+  FROM \`Static\` TO Property,
+  FROM \`Static\` TO Class,
+  FROM \`Variable\` TO Method,
+  FROM \`Variable\` TO Function,
+  FROM \`Variable\` TO Property,
+  FROM \`Property\` TO Method,
+  FROM \`Property\` TO Function,
   FROM \`Static\` TO Community,
   FROM \`Variable\` TO Community,
   FROM \`Property\` TO Community,
@@ -522,6 +536,18 @@ export const NODE_SCHEMA_QUERIES = [
   // MCP tools
   TOOL_SCHEMA,
 ];
+
+/**
+ * 从 RELATION_SCHEMA 直接派生的合法 `(fromLabel, toLabel)` 对集合（键格式 `"${from}|${to}"`）。
+ * CSV 拆分阶段用它在 COPY 之前过滤未声明的 from-to 组合，杜绝 LadybugDB binder 因
+ * `Rel table CodeRelation does not contain X-Y from-to pair` 整批失败。
+ */
+export const RELATION_VALID_PAIRS: ReadonlySet<string> = new Set(
+  Array.from(
+    RELATION_SCHEMA.matchAll(/FROM\s+`?(\w+)`?\s+TO\s+`?(\w+)`?/g),
+    (m) => `${m[1]}|${m[2]}`,
+  ),
+);
 
 export const REL_SCHEMA_QUERIES = [RELATION_SCHEMA];
 

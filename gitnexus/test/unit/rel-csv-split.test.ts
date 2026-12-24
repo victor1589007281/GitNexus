@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { splitRelCsvByLabelPair } from '../../src/core/lbug/lbug-adapter.js';
+import { RELATION_SCHEMA, RELATION_VALID_PAIRS } from '../../src/core/lbug/schema.js';
 
 /**
  * Regression tests for splitRelCsvByLabelPair (PR #818).
@@ -277,5 +278,47 @@ describe('splitRelCsvByLabelPair', () => {
     expect(result.totalValidRels).toBe(0);
     expect(result.skippedRels).toBe(0);
     expect(result.relHeader).toBe(HEADER);
+  });
+});
+
+describe('RELATION_VALID_PAIRS from-to filter', () => {
+  it('derives unique from-to pairs matching RELATION_SCHEMA and includes Const ownership edges', () => {
+    const ddlPairs = Array.from(
+      RELATION_SCHEMA.matchAll(/FROM\s+`?(\w+)`?\s+TO\s+`?(\w+)`?/g),
+      (m) => `${m[1]}|${m[2]}`,
+    );
+    expect(new Set(ddlPairs).size).toBe(ddlPairs.length);
+    expect(RELATION_VALID_PAIRS.size).toBe(ddlPairs.length);
+    expect(RELATION_VALID_PAIRS.has('Const|Method')).toBe(true);
+    expect(RELATION_VALID_PAIRS.has('Const|Function')).toBe(true);
+    expect(RELATION_VALID_PAIRS.has('File|Function')).toBe(true);
+  });
+
+  it('keeps declared pairs and skips undeclared from-to pairs before COPY', async () => {
+    const validTables = new Set(['Const', 'Method', 'File', 'Folder']);
+    const csvPath = writeCsv([
+      HEADER,
+      csvLine('Const:obj', 'Method:obj.run', 'HAS_METHOD'),
+      csvLine('Folder:src', 'Const:src.config', 'CONTAINS'), // Folder|Const not in DDL
+      csvLine('File:a.ts', 'Method:foo'),
+    ]);
+
+    const streams: MockWriteStream[] = [];
+    const result = await splitRelCsvByLabelPair(
+      csvPath,
+      tmpDir,
+      validTables,
+      getNodeLabel,
+      mockFactory(streams),
+      { validRelPairs: RELATION_VALID_PAIRS },
+    );
+
+    expect(result.totalValidRels).toBe(2);
+    expect(result.skippedRels).toBe(1);
+    expect(result.skippedPairCounts['Folder|Const']).toBe(1);
+    expect(result.relsByPairMeta.has('Const|Method')).toBe(true);
+    expect(result.relsByPairMeta.get('Const|Method')?.rows).toBe(1);
+    expect(result.relsByPairMeta.has('Folder|Const')).toBe(false);
+    expect(streams.length).toBe(2);
   });
 });
