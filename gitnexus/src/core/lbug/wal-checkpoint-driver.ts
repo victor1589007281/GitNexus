@@ -163,7 +163,7 @@ export const startWalCheckpointDriver = (
   let inflight: Promise<void> | null = null;
 
   const tick = async (): Promise<void> => {
-    if (stopped) return;
+    if (stopped || inflight) return;
     inflight = runCheckpointWithRetry()
       .then(() => undefined)
       .catch((err) => {

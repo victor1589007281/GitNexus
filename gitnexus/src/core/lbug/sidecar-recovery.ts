@@ -1,5 +1,6 @@
 import fs from 'fs/promises';
 import path from 'path';
+import { isAnalyzeWriteLockHeld } from './write-lock.js';
 
 export type LbugSidecarState =
   | { kind: 'clean'; dbPath: string }
@@ -289,6 +290,10 @@ export async function preflightLbugSidecars(
   if (sidecarPreflightDisabled() || !options.allowQuarantine) return state;
 
   if (state.kind === 'tiny-orphan-wal') {
+    // Never rename a small fresh WAL while a live analyze writer holds the
+    // cross-process write lock — a WAL < 4KB with no shadow is normal during
+    // active writing, and moving it tears the writer's WAL generation.
+    if (await isAnalyzeWriteLockHeld(dbPath)) return state;
     await quarantineWalForMissingShadow(dbPath, {
       logger: options.logger,
       level: 'debug',
@@ -342,6 +347,7 @@ export async function finalizeLbugSidecarsAfterClose(
   }
 
   if (state.kind === 'tiny-orphan-wal') {
+    if (await isAnalyzeWriteLockHeld(dbPath)) return;
     try {
       await quarantineWalForMissingShadow(dbPath, {
         logger: options.logger,

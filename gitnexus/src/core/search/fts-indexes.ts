@@ -4,7 +4,7 @@ import { FTS_INDEXES } from './fts-schema.js';
 export interface CreateSearchFTSIndexesOptions {
   onIndexStart?: (table: string, indexName: string) => void;
   onIndexReady?: (table: string, indexName: string) => void;
-  /** Only for the explicit `--repair-fts` path; regular analyze fails on corrupted rows. */
+  /** Retained for `--repair-fts` callers; byte-level UTF-8 repair always runs before CREATE_FTS_INDEX. */
   allowUtf8Repair?: boolean;
 }
 

@@ -34,7 +34,10 @@ describe('run-analyze module', () => {
         cwd: tmpRepo.dbPath,
         encoding: 'utf-8',
       }).trim();
-      const { storagePath } = getStoragePaths(tmpRepo.dbPath);
+      const { storagePath, lbugPath } = getStoragePaths(tmpRepo.dbPath);
+      await fs.mkdir(storagePath, { recursive: true });
+      // Up-to-date fast path also requires the LadybugDB store file to exist.
+      await fs.writeFile(lbugPath, 'placeholder-store');
       const meta: RepoMeta = {
         repoPath: tmpRepo.dbPath,
         lastCommit: currentCommit,

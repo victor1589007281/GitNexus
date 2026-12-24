@@ -4,6 +4,8 @@ import { createInterface } from 'readline';
 import { once } from 'events';
 import { finished } from 'stream/promises';
 import path from 'path';
+import os from 'os';
+import { AsyncLocalStorage } from 'async_hooks';
 import lbug from '@ladybugdb/core';
 import { KnowledgeGraph } from '../graph/types.js';
 import {
@@ -38,6 +40,39 @@ import {
   shadowSidecarRecoveryMessage,
 } from './sidecar-recovery.js';
 import { isVectorExtensionSupportedByPlatform } from '../platform/capabilities.js';
+import { deepSanitizeParams, decodeUtf8Lossy, isValidUtf8Bytes } from './utf8.js';
+import { isAnalyzeWriteLockHeld, isPidAlive } from './write-lock.js';
+import { notifyCoreDbClosed } from './db-lifecycle-events.js';
+
+export { isValidUtf8Bytes };
+
+/**
+ * Per-process serialization of all native calls on the singleton `conn`.
+ *
+ * LadybugDB `Connection` is NOT thread-safe: `conn.query()` / `conn.execute()`
+ * dispatch `queryAsync` / `executeAsync` onto libuv worker threads with NO
+ * internal queueing. Concurrent callers (analyze COPY vs. the 5s
+ * `wal-checkpoint-driver` CHECKPOINT vs. HTTP query handlers vs. `closeLbug`)
+ * therefore run native queries concurrently on one Connection and can trigger
+ * `double free or corruption (out)` / segfaults.
+ *
+ * Reentrant within one async chain via AsyncLocalStorage so nested helpers
+ * (`safeClose` → `flushWAL` → `queryAndDrain`, `createFTSIndex` → `executePrepared`)
+ * never deadlock on themselves.
+ */
+const connLockContext = new AsyncLocalStorage<boolean>();
+let connLockTail: Promise<void> = Promise.resolve();
+
+const withConnLock = <T>(fn: () => Promise<T>): Promise<T> => {
+  if (connLockContext.getStore()) return fn();
+  const run = (): Promise<T> => connLockContext.run(true, fn);
+  const next = connLockTail.then(run, run);
+  connLockTail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+};
 
 import { logger } from '../logger.js';
 // ---------------------------------------------------------------------------
@@ -239,8 +274,6 @@ const summarizeError = (err: unknown): string =>
 // timestamp so stale locks from crashed processes can be reclaimed.
 // ---------------------------------------------------------------------------
 
-/** Maximum age (ms) before an init lock is considered stale. */
-const INIT_LOCK_STALE_MS = 30_000;
 /** Maximum attempts to acquire the init lock before giving up. */
 const INIT_LOCK_MAX_ATTEMPTS = 6;
 /** Delay between lock-acquisition retries (ms). */
@@ -253,35 +286,35 @@ const initLockPath = (dbPath: string): string => `${dbPath}.init.lock`;
  * Uses `process.kill(pid, 0)` which sends signal 0 (a no-op probe) —
  * it throws ESRCH when the process does not exist.
  */
-const isProcessAlive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
+const isProcessAlive = (pid: number): boolean => isPidAlive(pid);
 
 /**
  * Try to break a stale lock whose owning process has exited.
  * Returns `true` if the stale lock was removed (caller should retry acquire).
  * Returns `false` if the lock is still valid (another live process owns it).
+ *
+ * NEVER breaks a lock owned by a live local PID merely because of lock age:
+ * large repos legitimately hold DB initialization/open for more than 30s, and
+ * breaking a live lock lets a second process unlink `.wal`/`.shadow` sidecars
+ * underneath an active writer.
  */
 const tryBreakStaleLock = async (lockPath: string): Promise<boolean> => {
+  if (typeof fs.readFile !== 'function') return false;
   try {
     const content = await fs.readFile(lockPath, 'utf-8');
-    const parsed = JSON.parse(content) as { pid?: number; ts?: number };
+    const parsed = JSON.parse(content) as { pid?: number; ts?: number; hostname?: string };
 
-    // If the owning process is still alive AND the lock is not stale, don't break.
-    if (typeof parsed.pid === 'number' && isProcessAlive(parsed.pid)) {
-      // Even a live process's lock can be stale if it's been held too long
-      // (e.g. the process is hung). Check the timestamp.
-      if (typeof parsed.ts === 'number' && Date.now() - parsed.ts < INIT_LOCK_STALE_MS) {
-        return false;
-      }
+    // Foreign-host lock on a shared filesystem: never reclaim via local PID check.
+    if (typeof parsed.hostname === 'string' && parsed.hostname !== os.hostname()) {
+      return false;
     }
 
-    // PID is gone or lock exceeded INIT_LOCK_STALE_MS — reclaim it.
+    // If the owning process is still alive, never break its lock regardless of age.
+    if (typeof parsed.pid === 'number' && isProcessAlive(parsed.pid)) {
+      return false;
+    }
+
+    // PID is gone — unlink best-effort.
     await fs.unlink(lockPath);
     logger.warn(
       `GitNexus: removed stale init lock (pid=${parsed.pid ?? '?'}, age=${typeof parsed.ts === 'number' ? `${Date.now() - parsed.ts}ms` : '?'})`,
@@ -312,7 +345,13 @@ const tryBreakStaleLock = async (lockPath: string): Promise<boolean> => {
  */
 export const acquireInitLock = async (dbPath: string): Promise<() => Promise<void>> => {
   const lockPath = initLockPath(dbPath);
-  const payload = JSON.stringify({ pid: process.pid, ts: Date.now() });
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const payload = JSON.stringify({
+    pid: process.pid,
+    ts: Date.now(),
+    hostname: os.hostname(),
+    token,
+  });
 
   // Ensure the parent directory exists before creating the lock file.
   // On a fresh repo the `.gitnexus/` directory may not exist yet, and
@@ -329,8 +368,15 @@ export const acquireInitLock = async (dbPath: string): Promise<() => Promise<voi
       await handle.close();
 
       // Return the idempotent release function
+      let released = false;
       return async () => {
+        if (released) return;
+        released = true;
         try {
+          if (typeof fs.readFile === 'function') {
+            const current = JSON.parse(await fs.readFile(lockPath, 'utf-8')) as { token?: string };
+            if (current.token !== token) return; // lock already reclaimed/replaced by someone else
+          }
           await fs.unlink(lockPath);
         } catch (err) {
           if (!isMissingFileError(err)) {
@@ -442,9 +488,19 @@ const readQueryRows = async (
   return rows;
 };
 
-const queryAndDrain = async (targetConn: lbug.Connection, cypher: string): Promise<void> => {
+const queryAndDrainUnlocked = async (
+  targetConn: lbug.Connection,
+  cypher: string,
+): Promise<void> => {
   const queryResult = await targetConn.query(cypher);
   await drainQueryResult(queryResult);
+};
+
+const queryAndDrain = async (targetConn: lbug.Connection, cypher: string): Promise<void> => {
+  if (targetConn && targetConn === conn) {
+    return withConnLock(() => queryAndDrainUnlocked(targetConn, cypher));
+  }
+  return queryAndDrainUnlocked(targetConn, cypher);
 };
 
 const READ_ONLY_SHADOW_REPLAY_PROBE = 'MATCH (n) RETURN n LIMIT 1';
@@ -475,10 +531,22 @@ const refuseLargeWalQuarantine = async (
   }
 };
 
+const assertNoForeignAnalyzeWriter = async (dbPath: string, action: string): Promise<void> => {
+  if (await isAnalyzeWriteLockHeld(dbPath, { excludePid: process.pid })) {
+    // Message intentionally contains "lock" so isDbBusyError / pool lock retry
+    // classifiers treat it as a transient contention condition.
+    throw new Error(
+      `GitNexus: cannot run ${action} on ${dbPath}: a LadybugDB write lock is held by another ` +
+        'active `gitnexus analyze` process; retry once the analyze run finishes.',
+    );
+  }
+};
+
 const reopenReadOnlyAfterMissingShadow = async (
   dbPath: string,
   err: unknown,
 ): Promise<LbugConnectionHandle> => {
+  await assertNoForeignAnalyzeWriter(dbPath, 'read-only missing-shadow WAL quarantine');
   await refuseLargeWalQuarantine(dbPath, 'read-only', err);
   try {
     await quarantineWalForMissingShadow(dbPath, {
@@ -507,6 +575,7 @@ const reopenWritableAfterMissingShadow = async (
   dbPath: string,
   err: unknown,
 ): Promise<LbugConnectionHandle> => {
+  await assertNoForeignAnalyzeWriter(dbPath, 'writable missing-shadow WAL quarantine');
   await refuseLargeWalQuarantine(dbPath, 'writable', err);
   try {
     await quarantineWalForMissingShadow(dbPath, {
@@ -543,6 +612,7 @@ const ensureReadOnlyConnectionUsable = async (
 
   await closeLbugConnection(handle);
 
+  await assertNoForeignAnalyzeWriter(dbPath, 'writable shadow-replay recovery open');
   let writable: LbugConnectionHandle;
   try {
     writable = await openLbugConnection(lbug, dbPath);
@@ -726,6 +796,7 @@ const doInitLbug = async (dbPath: string, readOnly: boolean = false) => {
     conn = usable.conn;
     currentDbReadOnly = true;
   } else {
+    await assertNoForeignAnalyzeWriter(dbPath, 'open writable LadybugDB connection');
     // LadybugDB stores the database as a single file (not a directory).
     // If the path already exists, it must be a valid LadybugDB database file.
     // Remove stale empty directories or files from older versions.
@@ -873,136 +944,93 @@ export const loadGraphToLbug = async (
     return nodeId.split(':')[0];
   };
 
-  // Bulk COPY all node CSVs (sequential — LadybugDB allows only one write txn at a time)
-  const nodeFiles = [...csvResult.nodeFiles.entries()];
-  const totalSteps = nodeFiles.length + 1; // +1 for relationships
-  let stepsDone = 0;
+  try {
+    // Bulk COPY all node CSVs (sequential — LadybugDB allows only one write txn at a time)
+    const nodeFiles = [...csvResult.nodeFiles.entries()];
+    const totalSteps = nodeFiles.length + 1; // +1 for relationships
+    let stepsDone = 0;
 
-  for (const [table, { csvPath, rows }] of nodeFiles) {
-    stepsDone++;
-    log(`Loading nodes ${stepsDone}/${totalSteps}: ${table} (${rows.toLocaleString()} rows)`);
+    for (const [table, { csvPath, rows }] of nodeFiles) {
+      stepsDone++;
+      log(`Loading nodes ${stepsDone}/${totalSteps}: ${table} (${rows.toLocaleString()} rows)`);
 
-    const normalizedPath = normalizeCopyPath(csvPath);
-    const copyQuery = getCopyQuery(table, normalizedPath);
-
-    try {
-      await queryAndDrain(conn, copyQuery);
-    } catch (err) {
-      try {
-        const retryQuery = copyQuery.replace(
-          'auto_detect=false)',
-          'auto_detect=false, IGNORE_ERRORS=true)',
-        );
-        await queryAndDrain(conn, retryQuery);
-      } catch (retryErr) {
-        const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-        throw new Error(`COPY failed for ${table}: ${retryMsg.slice(0, 200)}`);
-      }
-    }
-  }
-
-  // Bulk COPY relationships — split by FROM→TO label pair (LadybugDB requires it)
-  const { relHeader, relsByPairMeta, pairWriteStreams, skippedRels, totalValidRels } =
-    await splitRelCsvByLabelPair(csvResult.relCsvPath, csvDir, validTables, getNodeLabel);
-
-  // Close all per-pair write streams before COPY. `stream/promises.finished`
-  // resolves on the stream's 'finish' event and rejects on 'error' — replaces
-  // a hand-rolled promisification with the stdlib primitive.
-  await Promise.all(
-    Array.from(pairWriteStreams.values()).map(async (ws) => {
-      ws.end();
-      await finished(ws);
-    }),
-  );
-
-  const insertedRels = totalValidRels;
-  const warnings: string[] = [];
-  if (insertedRels > 0) {
-    log(`Loading edges: ${insertedRels.toLocaleString()} across ${relsByPairMeta.size} types`);
-
-    let pairIdx = 0;
-    let failedPairEdges = 0;
-    const failedPairCsvPaths = new Set<string>();
-
-    for (const [pairKey, { csvPath: pairCsvPath, rows }] of relsByPairMeta) {
-      pairIdx++;
-      const [fromLabel, toLabel] = pairKey.split('|');
-      const normalizedPath = normalizeCopyPath(pairCsvPath);
-      const copyQuery = `COPY ${REL_TABLE_NAME} FROM "${normalizedPath}" (from="${fromLabel}", to="${toLabel}", HEADER=true, ESCAPE='"', DELIM=',', QUOTE='"', PARALLEL=false, auto_detect=false)`;
-
-      if (pairIdx % 5 === 0 || rows > 1000) {
-        log(`Loading edges: ${pairIdx}/${relsByPairMeta.size} types (${fromLabel} -> ${toLabel})`);
-      }
+      const normalizedPath = normalizeCopyPath(csvPath);
+      const copyQuery = getCopyQuery(table, normalizedPath);
 
       try {
         await queryAndDrain(conn, copyQuery);
       } catch (err) {
-        try {
-          const retryQuery = copyQuery.replace(
-            'auto_detect=false)',
-            'auto_detect=false, IGNORE_ERRORS=true)',
+        // Never retry with IGNORE_ERRORS=true after a failed COPY: LadybugDB may
+        // already have copied part of the file without enforcing primary keys,
+        // so a full-file retry creates duplicate node IDs and torn string
+        // payloads (one root cause of cross-generation invalid UTF-8 bytes).
+        // Surface the real error so run-analyze can rebuild cleanly.
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`COPY failed for ${table}: ${msg.slice(0, 300)}`);
+      }
+    }
+
+    // Bulk COPY relationships — split by FROM→TO label pair (LadybugDB requires it)
+    const {
+      relHeader: _relHeader,
+      relsByPairMeta,
+      pairWriteStreams,
+      skippedRels,
+      totalValidRels,
+    } = await splitRelCsvByLabelPair(csvResult.relCsvPath, csvDir, validTables, getNodeLabel);
+
+    // Close all per-pair write streams before COPY. `stream/promises.finished`
+    // resolves on the stream's 'finish' event and rejects on 'error' — replaces
+    // a hand-rolled promisification with the stdlib primitive.
+    await Promise.all(
+      Array.from(pairWriteStreams.values()).map(async (ws) => {
+        ws.end();
+        await finished(ws);
+      }),
+    );
+
+    const insertedRels = totalValidRels;
+    const warnings: string[] = [];
+    if (insertedRels > 0) {
+      log(`Loading edges: ${insertedRels.toLocaleString()} across ${relsByPairMeta.size} types`);
+
+      let pairIdx = 0;
+      for (const [pairKey, { csvPath: pairCsvPath, rows }] of relsByPairMeta) {
+        pairIdx++;
+        const [fromLabel, toLabel] = pairKey.split('|');
+        const normalizedPath = normalizeCopyPath(pairCsvPath);
+        const copyQuery = `COPY ${REL_TABLE_NAME} FROM "${normalizedPath}" (from="${fromLabel}", to="${toLabel}", HEADER=true, ESCAPE='"', DELIM=',', QUOTE='"', PARALLEL=false, auto_detect=false)`;
+
+        if (pairIdx % 5 === 0 || rows > 1000) {
+          log(
+            `Loading edges: ${pairIdx}/${relsByPairMeta.size} types (${fromLabel} -> ${toLabel})`,
           );
-          await queryAndDrain(conn, retryQuery);
-        } catch (retryErr) {
-          const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
-          warnings.push(`${fromLabel}->${toLabel} (${rows} edges): ${retryMsg.slice(0, 80)}`);
-          failedPairEdges += rows;
-          failedPairCsvPaths.add(pairCsvPath);
+        }
+
+        try {
+          await queryAndDrain(conn, copyQuery);
+        } catch (err) {
+          // Do NOT partially fall back to per-row INSERTs on a failed COPY: rows
+          // already inserted by the partial COPY would be duplicated. Fail
+          // loudly so run-analyze can perform a clean full rebuild.
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `COPY failed for relationship ${fromLabel}->${toLabel} (${rows} edges): ${msg.slice(0, 300)}`,
+          );
         }
       }
-      // Only delete if not in failedPairCsvPaths (needed for fallback)
-      if (!failedPairCsvPaths.has(pairCsvPath)) {
-        try {
-          await fs.unlink(pairCsvPath);
-        } catch {}
-      }
     }
 
-    if (failedPairCsvPaths.size > 0) {
-      log(`Inserting ${failedPairEdges} edges individually (missing schema pairs)`);
-      // Read failed pair files and merge for fallback inserts
-      const allLines: string[] = [relHeader];
-      for (const failedPath of failedPairCsvPaths) {
-        try {
-          const content = await fs.readFile(failedPath, 'utf-8');
-          const lines = content.split('\n');
-          // Skip header line (first) and empty lines
-          for (let i = 1; i < lines.length; i++) {
-            if (lines[i].trim()) allLines.push(lines[i]);
-          }
-        } catch {}
-        try {
-          await fs.unlink(failedPath);
-        } catch {}
-      }
-      if (allLines.length > 1) {
-        await fallbackRelationshipInserts(allLines, validTables, getNodeLabel);
-      }
-    }
-  }
-
-  // Cleanup all CSVs
-  try {
-    await fs.unlink(csvResult.relCsvPath);
-  } catch {}
-  for (const [, { csvPath }] of csvResult.nodeFiles) {
+    return { success: true, insertedRels, skippedRels, warnings };
+  } finally {
+    // Always remove this run's CSV directory (success AND failure) so failed
+    // runs do not leave multi-hundred-MB csv-* directories behind.
     try {
-      await fs.unlink(csvPath);
-    } catch {}
-  }
-  try {
-    const remaining = await fs.readdir(csvDir);
-    for (const f of remaining) {
-      try {
-        await fs.unlink(path.join(csvDir, f));
-      } catch {}
+      await fs.rm(csvDir, { recursive: true, force: true });
+    } catch {
+      /* best-effort */
     }
-  } catch {}
-  try {
-    await fs.rmdir(csvDir);
-  } catch {}
-
-  return { success: true, insertedRels, skippedRels, warnings };
+  }
 };
 
 // LadybugDB default ESCAPE is '\' (backslash), but our CSV uses RFC 4180 escaping ("" for literal quotes).
@@ -1063,7 +1091,11 @@ const fallbackRelationshipInserts = async (
       const step = parseInt(stepStr) || 0;
 
       const esc = (s: string) =>
-        s.replace(/'/g, "''").replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+        sanitizeUTF8(s)
+          .replace(/\\/g, '\\\\')
+          .replace(/'/g, "''")
+          .replace(/\n/g, '\\n')
+          .replace(/\r/g, '\\r');
       await queryAndDrain(
         conn,
         `
@@ -1183,8 +1215,11 @@ export const insertNodeToLbug = async (
       query = `CREATE (n:${t} {id: ${escapeValue(properties.id)}, name: ${escapeValue(properties.name)}, filePath: ${escapeValue(properties.filePath)}, startLine: ${properties.startLine || 0}, endLine: ${properties.endLine || 0}, content: ${escapeValue(properties.content || '')}${descPart}})`;
     }
 
-    // Use per-query connection if dbPath provided (avoids lock conflicts)
-    if (targetDbPath) {
+    // Use the singleton connection when the target DB is already open on it
+    // (avoids a second writable Database handle on the same path in-process,
+    // which LadybugDB file locks do NOT mutually exclude). Only open a per-call
+    // handle when no singleton DB is open on that path.
+    if (targetDbPath && !(conn && currentDbPath === targetDbPath)) {
       const tempHandle = await openLbugConnection(lbug, targetDbPath);
       try {
         await queryAndDrain(tempHandle.conn, query);
@@ -1226,9 +1261,9 @@ export const batchInsertNodesToLbug = async (
     return `'${sanitizeUTF8(String(v)).replace(/\\/g, '\\\\').replace(/'/g, "''").replace(/\n/g, '\\n').replace(/\r/g, '\\r')}'`;
   };
 
-  // Open a single connection for all inserts
-  const tempHandle = await openLbugConnection(lbug, dbPath);
-  const tempConn = tempHandle.conn;
+  const reuseSingleton = !!conn && currentDbPath === dbPath;
+  const tempHandle = reuseSingleton ? null : await openLbugConnection(lbug, dbPath);
+  const tempConn = tempHandle ? tempHandle.conn : conn!;
 
   let inserted = 0;
   let failed = 0;
@@ -1274,7 +1309,7 @@ export const batchInsertNodesToLbug = async (
       }
     }
   } finally {
-    await closeLbugConnection(tempHandle);
+    if (tempHandle) await closeLbugConnection(tempHandle);
   }
 
   return { inserted, failed };
@@ -1288,119 +1323,130 @@ export const streamQuery = async (
   cypher: string,
   onRow: (row: any) => void | Promise<void>,
 ): Promise<number> => {
-  if (!conn) {
-    throw new Error('LadybugDB not initialized. Call initLbug first.');
-  }
-
-  const queryResult = await conn.query(cypher);
-  const results = Array.isArray(queryResult) ? queryResult : [queryResult];
-  const result = results[0];
-  let rowCount = 0;
-  let streamError: unknown;
-
-  try {
-    while (await result.hasNext()) {
-      const row = await result.getNext();
-      await onRow(row);
-      rowCount++;
+  return withConnLock(async () => {
+    if (!conn) {
+      throw new Error('LadybugDB not initialized. Call initLbug first.');
     }
-    return rowCount;
-  } catch (err) {
-    streamError = err;
-    throw err;
-  } finally {
+
+    const queryResult = await conn.query(cypher);
+    const results = Array.isArray(queryResult) ? queryResult : [queryResult];
+    const result = results[0];
+    let rowCount = 0;
+    let streamError: unknown;
+
     try {
-      await drainQueryResult(results);
+      while (await result.hasNext()) {
+        const row = await result.getNext();
+        await onRow(row);
+        rowCount++;
+      }
+      return rowCount;
     } catch (err) {
-      if (streamError === undefined) throw err;
+      streamError = err;
+      throw err;
+    } finally {
+      try {
+        await drainQueryResult(results);
+      } catch (err) {
+        if (streamError === undefined) throw err;
+      }
     }
-  }
+  });
 };
 
 /**
  * Execute a single parameterized query (prepare/execute pattern).
  * Prevents Cypher injection by binding values as parameters.
+ * String parameters (including nested arrays/objects) are recursively
+ * sanitized with `sanitizeUTF8` at this unified execution boundary.
  */
 export const executePrepared = async (
   cypher: string,
   params: Record<string, any>,
 ): Promise<any[]> => {
-  if (!conn) {
-    throw new Error('LadybugDB not initialized. Call initLbug first.');
-  }
-  const stmt = await conn.prepare(cypher);
-  if (!stmt.isSuccess()) {
-    const errMsg = await stmt.getErrorMessage();
-    throw new Error(`Prepare failed: ${errMsg}`);
-  }
-  const queryResult = await conn.execute(stmt, params);
-  return await readQueryRows(queryResult);
+  return withConnLock(async () => {
+    if (!conn) {
+      throw new Error('LadybugDB not initialized. Call initLbug first.');
+    }
+    const safeParams = deepSanitizeParams(params ?? {});
+    const stmt = await conn.prepare(cypher);
+    if (!stmt.isSuccess()) {
+      const errMsg = await stmt.getErrorMessage();
+      throw new Error(`Prepare failed: ${errMsg}`);
+    }
+    const queryResult = await conn.execute(stmt, safeParams);
+    return await readQueryRows(queryResult);
+  });
 };
 
 export const executeWithReusedStatement = async (
   cypher: string,
   paramsList: Array<Record<string, any>>,
 ): Promise<void> => {
-  if (!conn) {
-    throw new Error('LadybugDB not initialized. Call initLbug first.');
-  }
-  if (paramsList.length === 0) return;
+  return withConnLock(async () => {
+    if (!conn) {
+      throw new Error('LadybugDB not initialized. Call initLbug first.');
+    }
+    if (paramsList.length === 0) return;
 
-  const SUB_BATCH_SIZE = 4;
-  for (let i = 0; i < paramsList.length; i += SUB_BATCH_SIZE) {
-    const subBatch = paramsList.slice(i, i + SUB_BATCH_SIZE);
-    const stmt = await conn.prepare(cypher);
-    if (!stmt.isSuccess()) {
-      const errMsg = await stmt.getErrorMessage();
-      throw new Error(`Prepare failed: ${errMsg}`);
-    }
-    try {
-      for (const params of subBatch) {
-        await drainQueryResult(await conn.execute(stmt, params));
+    const SUB_BATCH_SIZE = 4;
+    for (let i = 0; i < paramsList.length; i += SUB_BATCH_SIZE) {
+      const subBatch = paramsList.slice(i, i + SUB_BATCH_SIZE);
+      const stmt = await conn.prepare(cypher);
+      if (!stmt.isSuccess()) {
+        const errMsg = await stmt.getErrorMessage();
+        throw new Error(`Prepare failed: ${errMsg}`);
       }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const queryPreview = cypher.replace(/\s+/g, ' ').slice(0, 120);
-      throw new Error(
-        `Batch execution failed for rows ${i + 1}-${i + subBatch.length}: ${msg} (${queryPreview})`,
-      );
+      try {
+        for (const params of subBatch) {
+          await drainQueryResult(await conn.execute(stmt, deepSanitizeParams(params)));
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        const queryPreview = cypher.replace(/\s+/g, ' ').slice(0, 120);
+        throw new Error(
+          `Batch execution failed for rows ${i + 1}-${i + subBatch.length}: ${msg} (${queryPreview})`,
+        );
+      }
+      // Note: LadybugDB PreparedStatement doesn't require explicit close()
     }
-    // Note: LadybugDB PreparedStatement doesn't require explicit close()
-  }
+  });
 };
 
 export const getLbugStats = async (): Promise<{ nodes: number; edges: number }> => {
-  if (!conn) return { nodes: 0, edges: 0 };
+  return withConnLock(async () => {
+    if (!conn) return { nodes: 0, edges: 0 };
 
-  let totalNodes = 0;
-  for (const tableName of NODE_TABLES) {
+    let totalNodes = 0;
+    for (const tableName of NODE_TABLES) {
+      try {
+        const queryResult = await conn.query(
+          `MATCH (n:${escapeTableName(tableName)}) RETURN count(n) AS cnt`,
+        );
+        const nodeRows = await readQueryRows(queryResult);
+        if (nodeRows.length > 0) {
+          totalNodes += Number(nodeRows[0]?.cnt ?? nodeRows[0]?.[0] ?? 0);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    let totalEdges = 0;
     try {
       const queryResult = await conn.query(
-        `MATCH (n:${escapeTableName(tableName)}) RETURN count(n) AS cnt`,
+        `MATCH ()-[r:${REL_TABLE_NAME}]->() RETURN count(r) AS cnt`,
       );
-      const nodeRows = await readQueryRows(queryResult);
-      if (nodeRows.length > 0) {
-        totalNodes += Number(nodeRows[0]?.cnt ?? nodeRows[0]?.[0] ?? 0);
+      const edgeRows = await readQueryRows(queryResult);
+      if (edgeRows.length > 0) {
+        totalEdges = Number(edgeRows[0]?.cnt ?? edgeRows[0]?.[0] ?? 0);
       }
     } catch {
       // ignore
     }
-  }
 
-  let totalEdges = 0;
-  try {
-    const queryResult = await conn.query(
-      `MATCH ()-[r:${REL_TABLE_NAME}]->() RETURN count(r) AS cnt`,
-    );
-    const edgeRows = await readQueryRows(queryResult);
-    if (edgeRows.length > 0) {
-      totalEdges = Number(edgeRows[0]?.cnt ?? edgeRows[0]?.[0] ?? 0);
-    }
-  } catch {
-    // ignore
-  }
-
-  return { nodes: totalNodes, edges: totalEdges };
+    return { nodes: totalNodes, edges: totalEdges };
+  });
 };
 
 /**
@@ -1414,67 +1460,69 @@ export const loadCachedEmbeddings = async (): Promise<{
   embeddingNodeIds: Set<string>;
   embeddings: CachedEmbedding[];
 }> => {
-  if (!conn) {
-    return { embeddingNodeIds: new Set(), embeddings: [] };
-  }
-
-  const embeddingNodeIds = new Set<string>();
-  const embeddings: CachedEmbedding[] = [];
-  try {
-    // Schema migration detection: query with new columns to verify schema version.
-    // Old schema only had (nodeId, embedding); new schema adds (id, chunkIndex, startLine, endLine, contentHash).
-    // If the query fails (column missing), we return empty cache to force a full rebuild.
-    try {
-      const check = await conn.query(
-        `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex LIMIT 1`,
-      );
-      await readQueryRows(check);
-    } catch {
+  return withConnLock(async () => {
+    if (!conn) {
       return { embeddingNodeIds: new Set(), embeddings: [] };
     }
 
-    // Try to read contentHash alongside chunk columns
-    let rows: any;
-    let hasContentHash = true;
+    const embeddingNodeIds = new Set<string>();
+    const embeddings: CachedEmbedding[] = [];
     try {
-      rows = await conn.query(
-        `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, e.startLine AS startLine, e.endLine AS endLine, e.embedding AS embedding, e.contentHash AS contentHash`,
-      );
-    } catch (err: any) {
-      // Fallback for legacy DBs without contentHash column
-      const msg = err?.message ?? '';
-      if (isMissingColumnOrTableError(msg)) {
-        hasContentHash = false;
-        rows = await conn.query(
-          `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, e.startLine AS startLine, e.endLine AS endLine, e.embedding AS embedding`,
+      // Schema migration detection: query with new columns to verify schema version.
+      // Old schema only had (nodeId, embedding); new schema adds (id, chunkIndex, startLine, endLine, contentHash).
+      // If the query fails (column missing), we return empty cache to force a full rebuild.
+      try {
+        const check = await conn.query(
+          `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex LIMIT 1`,
         );
-      } else {
-        throw err;
+        await readQueryRows(check);
+      } catch {
+        return { embeddingNodeIds: new Set(), embeddings: [] };
       }
-    }
-    for (const row of await readQueryRows(rows)) {
-      const nodeId = String(row.nodeId ?? row[0] ?? '');
-      if (!nodeId) continue;
-      embeddingNodeIds.add(nodeId);
-      const embedding = row.embedding ?? row[4];
-      if (embedding) {
-        embeddings.push({
-          nodeId,
-          chunkIndex: Number(row.chunkIndex ?? row[1] ?? 0),
-          startLine: Number(row.startLine ?? row[2] ?? 0),
-          endLine: Number(row.endLine ?? row[3] ?? 0),
-          embedding: Array.isArray(embedding)
-            ? embedding.map(Number)
-            : Array.from(embedding as any).map(Number),
-          contentHash: hasContentHash ? (row.contentHash ?? row[5] ?? undefined) : undefined,
-        });
-      }
-    }
-  } catch {
-    /* embedding table may not exist */
-  }
 
-  return { embeddingNodeIds, embeddings };
+      // Try to read contentHash alongside chunk columns
+      let rows: any;
+      let hasContentHash = true;
+      try {
+        rows = await conn.query(
+          `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, e.startLine AS startLine, e.endLine AS endLine, e.embedding AS embedding, e.contentHash AS contentHash`,
+        );
+      } catch (err: any) {
+        // Fallback for legacy DBs without contentHash column
+        const msg = err?.message ?? '';
+        if (isMissingColumnOrTableError(msg)) {
+          hasContentHash = false;
+          rows = await conn.query(
+            `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, e.startLine AS startLine, e.endLine AS endLine, e.embedding AS embedding`,
+          );
+        } else {
+          throw err;
+        }
+      }
+      for (const row of await readQueryRows(rows)) {
+        const nodeId = String(row.nodeId ?? row[0] ?? '');
+        if (!nodeId) continue;
+        embeddingNodeIds.add(nodeId);
+        const embedding = row.embedding ?? row[4];
+        if (embedding) {
+          embeddings.push({
+            nodeId,
+            chunkIndex: Number(row.chunkIndex ?? row[1] ?? 0),
+            startLine: Number(row.startLine ?? row[2] ?? 0),
+            endLine: Number(row.endLine ?? row[3] ?? 0),
+            embedding: Array.isArray(embedding)
+              ? embedding.map(Number)
+              : Array.from(embedding as any).map(Number),
+            contentHash: hasContentHash ? (row.contentHash ?? row[5] ?? undefined) : undefined,
+          });
+        }
+      }
+    } catch {
+      /* embedding table may not exist */
+    }
+
+    return { embeddingNodeIds, embeddings };
+  });
 };
 
 /**
@@ -1558,15 +1606,17 @@ export const fetchExistingEmbeddingHashes = async (
  * @see safeClose — CHECKPOINT + connection/database close
  */
 export const flushWAL = async (): Promise<void> => {
-  if (!conn) return;
-  try {
-    const checkpointResult = await conn.query('CHECKPOINT');
-    await drainQueryResult(checkpointResult);
-  } catch (err) {
-    logger.debug(
-      `GitNexus: LadybugDB CHECKPOINT skipped/failed during WAL flush: ${summarizeError(err)}`,
-    );
-  }
+  return withConnLock(async () => {
+    if (!conn) return;
+    try {
+      const checkpointResult = await conn.query('CHECKPOINT');
+      await drainQueryResult(checkpointResult);
+    } catch (err) {
+      logger.debug(
+        `GitNexus: LadybugDB CHECKPOINT skipped/failed during WAL flush: ${summarizeError(err)}`,
+      );
+    }
+  });
 };
 
 /**
@@ -1584,10 +1634,12 @@ export const flushWAL = async (): Promise<void> => {
  * whether to retry.
  */
 export const tryFlushWAL = async (): Promise<boolean> => {
-  if (!conn) return false;
-  const checkpointResult = await conn.query('CHECKPOINT');
-  await drainQueryResult(checkpointResult);
-  return true;
+  return withConnLock(async () => {
+    if (!conn) return false;
+    const checkpointResult = await conn.query('CHECKPOINT');
+    await drainQueryResult(checkpointResult);
+    return true;
+  });
 };
 
 /**
@@ -1601,54 +1653,71 @@ export const tryFlushWAL = async (): Promise<boolean> => {
  * @see closeLbug — safeClose + module state reset (full teardown)
  */
 export const safeClose = async (): Promise<void> => {
-  await flushWAL();
-  // Capture before close — currentDbPath stays set so the Windows post-close
-  // probe below knows which file to wait on.
-  const closingDbPath = currentDbPath;
-  if (conn) {
-    try {
-      // eslint-disable-next-line no-restricted-syntax -- sole authorised close site
-      await conn.close();
-    } catch {
-      /* best-effort */
+  let closedDbHandle: unknown = null;
+  await withConnLock(async () => {
+    // Drain any in-flight native queries on this connection (via withConnLock)
+    // before issuing CHECKPOINT and closing handles — closing conn/db while a
+    // native query is still executing causes `double free or corruption`.
+    await flushWAL();
+    // Capture before close — currentDbPath stays set so the Windows post-close
+    // probe below knows which file to wait on.
+    const closingDbPath = currentDbPath;
+    const wasReadOnly = currentDbReadOnly;
+    const closingDb = db;
+    if (conn) {
+      try {
+        // eslint-disable-next-line no-restricted-syntax -- sole authorised close site
+        await conn.close();
+      } catch {
+        /* best-effort */
+      }
+      conn = null;
     }
-    conn = null;
-  }
-  if (db) {
-    try {
-      // eslint-disable-next-line no-restricted-syntax -- sole authorised close site
-      await db.close();
-    } catch {
-      /* best-effort */
+    if (db) {
+      try {
+        // eslint-disable-next-line no-restricted-syntax -- sole authorised close site
+        await db.close();
+      } catch {
+        /* best-effort */
+      }
+      db = null;
     }
-    db = null;
-  }
-  // Windows: libuv reports `db.close()` resolved before the kernel has
-  // released the file handle. A subsequent `new Database(samePath)` in
-  // the same process can race the release. The probe (lbug-config.ts)
-  // forces any residual lock to surface as EBUSY/EPERM/EACCES so the
-  // open-time retry absorbs the lag.
-  if (process.platform === 'win32' && closingDbPath) {
-    const released = await waitForWindowsHandleRelease(closingDbPath);
-    if (!released) {
-      // Probe exhausted with a lock code still in flight. The next
-      // openLbugConnection will absorb whatever residual lag remains, but
-      // a chronic warning helps operators spot AV interference (Windows
-      // Defender holding the file far past the 250ms budget).
-      logger.warn(
-        { dbPath: closingDbPath },
-        '⚠️ LadybugDB file handle still locked after close (Windows). If this repeats, check antivirus/Defender exclusions for the GitNexus storage directory.',
-      );
+    currentDbReadOnly = false;
+    currentDbPath = null;
+    closedDbHandle = closingDb;
+    // Windows: libuv reports `db.close()` resolved before the kernel has
+    // released the file handle. A subsequent `new Database(samePath)` in
+    // the same process can race the release. The probe (lbug-config.ts)
+    // forces any residual lock to surface as EBUSY/EPERM/EACCES so the
+    // open-time retry absorbs the lag.
+    if (process.platform === 'win32' && closingDbPath) {
+      const released = await waitForWindowsHandleRelease(closingDbPath);
+      if (!released) {
+        // Probe exhausted with a lock code still in flight. The next
+        // openLbugConnection will absorb whatever residual lag remains, but
+        // a chronic warning helps operators spot AV interference (Windows
+        // Defender holding the file far past the 250ms budget).
+        logger.warn(
+          { dbPath: closingDbPath },
+          '⚠️ LadybugDB file handle still locked after close (Windows). If this repeats, check antivirus/Defender exclusions for the GitNexus storage directory.',
+        );
+      }
     }
-  }
-  if (closingDbPath) {
-    await finalizeLbugSidecarsAfterClose(closingDbPath, { logger });
+    // Read-only opens never own the WAL/shadow lifecycle; post-close sidecar
+    // quarantine on a read-only close could rename a live writer's fresh WAL.
+    if (closingDbPath && !wasReadOnly) {
+      await finalizeLbugSidecarsAfterClose(closingDbPath, { logger });
+    }
+  });
+  if (closedDbHandle) {
+    notifyCoreDbClosed(closedDbHandle);
   }
 };
 
 export const closeLbug = async (): Promise<void> => {
   await safeClose();
   currentDbPath = null;
+  currentDbReadOnly = false;
   ftsLoaded = false;
   vectorExtensionLoaded = false;
   ensuredFTSIndexes.clear();
@@ -1666,64 +1735,67 @@ export const deleteNodesForFile = async (
   filePath: string,
   dbPath?: string,
 ): Promise<{ deletedNodes: number }> => {
-  const usePerQuery = !!dbPath;
+  // Reuse the singleton connection when it is already open on the target DB
+  // instead of opening a second writable Database handle on the same file.
+  const usePerQuery = !!dbPath && !(conn && currentDbPath === dbPath);
 
-  // Set up connection (either use existing or create per-query)
   let tempHandle: LbugConnectionHandle | null = null;
-  let tempConn: lbug.Connection | null = null;
   let targetConn: lbug.Connection | null = conn;
 
   if (usePerQuery) {
     tempHandle = await openLbugConnection(lbug, dbPath);
-    tempConn = tempHandle.conn;
-    targetConn = tempConn;
+    targetConn = tempHandle.conn;
   } else if (!conn) {
     throw new Error('LadybugDB not initialized. Provide dbPath or call initLbug first.');
   }
 
   try {
-    let deletedNodes = 0;
-    const escapedPath = filePath.replace(/'/g, "''");
+    return await withConnLock(async () => {
+      let deletedNodes = 0;
+      const escapedPath = sanitizeUTF8(filePath).replace(/\\/g, '\\\\').replace(/'/g, "''");
 
-    // Delete nodes from each table that has filePath
-    // DETACH DELETE removes the node and all its relationships
-    for (const tableName of NODE_TABLES) {
-      // Skip tables that don't have filePath (Community, Process)
-      if (tableName === 'Community' || tableName === 'Process') continue;
+      // Delete nodes from each table that has filePath
+      // DETACH DELETE removes the node and all its relationships
+      for (const tableName of NODE_TABLES) {
+        // Skip tables that don't have filePath (Community, Process)
+        if (tableName === 'Community' || tableName === 'Process') continue;
 
-      try {
-        // First count how many we'll delete
-        const tn = escapeTableName(tableName);
-        const countResult = await targetConn!.query(
-          `MATCH (n:${tn}) WHERE n.filePath = '${escapedPath}' RETURN count(n) AS cnt`,
-        );
-        const rows = await readQueryRows(countResult);
-        const count = Number(rows[0]?.cnt ?? rows[0]?.[0] ?? 0);
-
-        if (count > 0) {
-          // Delete nodes (and implicitly their relationships via DETACH)
-          await queryAndDrain(
-            targetConn!,
-            `MATCH (n:${tn}) WHERE n.filePath = '${escapedPath}' DETACH DELETE n`,
+        try {
+          // First count how many we'll delete
+          const tn = escapeTableName(tableName);
+          const countResult = await targetConn!.query(
+            `MATCH (n:${tn}) WHERE n.filePath = '${escapedPath}' RETURN count(n) AS cnt`,
           );
-          deletedNodes += count;
+          const rows = await readQueryRows(countResult);
+          const count = Number(rows[0]?.cnt ?? rows[0]?.[0] ?? 0);
+
+          if (count > 0) {
+            // Delete nodes (and implicitly their relationships via DETACH)
+            await queryAndDrain(
+              targetConn!,
+              `MATCH (n:${tn}) WHERE n.filePath = '${escapedPath}' DETACH DELETE n`,
+            );
+            deletedNodes += count;
+          }
+        } catch (e) {
+          if (isInvalidUtf8Error(e)) throw e;
+          // Some tables may not support this query, skip
         }
-      } catch (e) {
-        // Some tables may not support this query, skip
       }
-    }
 
-    // Also delete any embeddings for nodes in this file
-    try {
-      await queryAndDrain(
-        targetConn!,
-        `MATCH (e:${EMBEDDING_TABLE_NAME}) WHERE e.nodeId STARTS WITH '${escapedPath}' DELETE e`,
-      );
-    } catch {
-      // Embedding table may not exist or nodeId format may differ
-    }
+      // Also delete any embeddings for nodes in this file
+      try {
+        await queryAndDrain(
+          targetConn!,
+          `MATCH (e:${EMBEDDING_TABLE_NAME}) WHERE e.nodeId STARTS WITH '${escapedPath}' DELETE e`,
+        );
+      } catch (e) {
+        if (isInvalidUtf8Error(e)) throw e;
+        // Embedding table may not exist or nodeId format may differ
+      }
 
-    return { deletedNodes };
+      return { deletedNodes };
+    });
   } finally {
     // Close per-query connection if used
     if (tempHandle) await closeLbugConnection(tempHandle);
@@ -1748,28 +1820,34 @@ export const getEmbeddingTableName = (): string => EMBEDDING_TABLE_NAME;
  * exports.
  */
 export const queryImporters = async (targetFilePath: string): Promise<string[]> => {
-  if (!conn) {
-    throw new Error('LadybugDB not initialized. Call initLbug first.');
-  }
-  const escaped = targetFilePath.replace(/'/g, "''");
-  const cypher = `
+  return withConnLock(async () => {
+    if (!conn) {
+      throw new Error('LadybugDB not initialized. Call initLbug first.');
+    }
+    const escaped = sanitizeUTF8(targetFilePath)
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "''")
+      .replace(/\n/g, '\\n')
+      .replace(/\r/g, '\\r');
+    const cypher = `
     MATCH (a)-[r:${REL_TABLE_NAME}]->(b)
     WHERE r.type = 'IMPORTS' AND b.filePath = '${escaped}'
     RETURN DISTINCT a.filePath AS importer
   `;
-  try {
-    const queryResult = await conn.query(cypher);
-    const result = Array.isArray(queryResult) ? queryResult[0] : queryResult;
-    const rows = await result.getAll();
-    const out: string[] = [];
-    for (const row of rows) {
-      const v = (row as { importer?: unknown }).importer;
-      if (typeof v === 'string' && v.length > 0) out.push(v);
+    try {
+      const queryResult = await conn.query(cypher);
+      const rows = await readQueryRows(queryResult);
+      const out: string[] = [];
+      for (const row of rows) {
+        const v = (row as { importer?: unknown }).importer;
+        if (typeof v === 'string' && v.length > 0) out.push(v);
+      }
+      return out;
+    } catch (e) {
+      if (isInvalidUtf8Error(e)) throw e;
+      return [];
     }
-    return out;
-  } catch {
-    return [];
-  }
+  });
 };
 
 /**
@@ -1782,25 +1860,27 @@ export const queryImporters = async (targetFilePath: string): Promise<string[]> 
 export const deleteAllCommunitiesAndProcesses = async (): Promise<{
   nodesDeleted: number;
 }> => {
-  if (!conn) {
-    throw new Error('LadybugDB not initialized. Call initLbug first.');
-  }
-  let nodesDeleted = 0;
-  for (const label of ['Community', 'Process']) {
-    try {
-      const countResult = await conn.query(`MATCH (n:${label}) RETURN count(n) AS cnt`);
-      const result = Array.isArray(countResult) ? countResult[0] : countResult;
-      const rows = await result.getAll();
-      const count = Number(rows[0]?.cnt ?? rows[0]?.[0] ?? 0);
-      if (count > 0) {
-        await conn.query(`MATCH (n:${label}) DETACH DELETE n`);
-        nodesDeleted += count;
-      }
-    } catch {
-      // Table may not exist yet on a freshly-initialized DB — fine.
+  return withConnLock(async () => {
+    if (!conn) {
+      throw new Error('LadybugDB not initialized. Call initLbug first.');
     }
-  }
-  return { nodesDeleted };
+    let nodesDeleted = 0;
+    for (const label of ['Community', 'Process']) {
+      try {
+        const countResult = await conn.query(`MATCH (n:${label}) RETURN count(n) AS cnt`);
+        const rows = await readQueryRows(countResult);
+        const count = Number(rows[0]?.cnt ?? rows[0]?.[0] ?? 0);
+        if (count > 0) {
+          await queryAndDrainUnlocked(conn, `MATCH (n:${label}) DETACH DELETE n`);
+          nodesDeleted += count;
+        }
+      } catch (e) {
+        if (isInvalidUtf8Error(e)) throw e;
+        // Table may not exist yet on a freshly-initialized DB — fine.
+      }
+    }
+    return { nodesDeleted };
+  });
 };
 
 // ============================================================================
@@ -1900,10 +1980,6 @@ export const isInvalidUtf8Error = (error: unknown): boolean =>
 /** Hard cap: beyond this many damaged rows a full rebuild is the safer recovery. */
 const MAX_UTF8_REPAIRS = 500;
 
-const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-// Non-fatal decode turns each invalid byte into U+FFFD, i.e. valid UTF-8 again.
-const LENIENT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
-
 const IDENTIFIER_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const asUtf8Bytes = (value: unknown): Uint8Array | null => {
@@ -1950,46 +2026,50 @@ export const repairInvalidUtf8Rows = async (
   const select = `MATCH (n:${tableName}) RETURN n.id AS id${columns
     .map((c) => `, encode(n.${c}) AS ${c}`)
     .join('')}`;
-  const raw = await conn.query(select);
-  const results = Array.isArray(raw) ? raw : [raw];
   const pending: Array<{ id: string; values: Record<string, string> }> = [];
   let scanned = 0;
+  let capExceeded = false;
 
-  try {
-    for (const result of results) {
-      while (result.hasNext()) {
-        const row = (await result.getNext()) as Record<string, unknown> | null;
-        if (!row) break;
-        scanned++;
-        const values: Record<string, string> = {};
-        for (const column of columns) {
-          const bytes = asUtf8Bytes(row[column]);
-          if (!bytes) continue; // NULL
-          try {
-            STRICT_UTF8_DECODER.decode(bytes);
-          } catch {
-            values[column] = sanitizeUTF8(LENIENT_UTF8_DECODER.decode(bytes));
+  await withConnLock(async () => {
+    const raw = await conn!.query(select);
+    const results = Array.isArray(raw) ? raw : [raw];
+    try {
+      for (const result of results) {
+        while (result.hasNext()) {
+          const row = (await result.getNext()) as Record<string, unknown> | null;
+          if (!row) break;
+          scanned++;
+          const values: Record<string, string> = {};
+          for (const column of columns) {
+            const bytes = asUtf8Bytes(row[column]);
+            if (!bytes) continue; // NULL
+            // Raw byte-level strict validation (rejects WTF-8 ED A0 80,
+            // overlongs, stray continuations, truncations — not just LOWER()).
+            if (!isValidUtf8Bytes(bytes)) {
+              values[column] = sanitizeUTF8(decodeUtf8Lossy(bytes));
+            }
           }
-        }
-        if (Object.keys(values).length > 0) {
-          pending.push({ id: String(row.id ?? ''), values });
-          if (pending.length > MAX_UTF8_REPAIRS) {
-            throw new Error(
-              `${tableName} has more than ${MAX_UTF8_REPAIRS} rows with invalid UTF-8; ` +
-                'run `gitnexus analyze --force` to rebuild the graph store instead of repairing in place.',
-            );
+          if (Object.keys(values).length > 0) {
+            pending.push({ id: String(row.id ?? ''), values });
+            if (pending.length > MAX_UTF8_REPAIRS) {
+              capExceeded = true;
+              return;
+            }
           }
         }
       }
-    }
-  } finally {
-    for (const result of results) {
-      try {
-        result.close();
-      } catch {
-        /* already drained/closed */
+    } finally {
+      for (const result of results) {
+        await closeQueryResult(result);
       }
     }
+  });
+
+  if (capExceeded) {
+    throw new Error(
+      `graph store is damaged/corrupt: ${tableName} has more than ${MAX_UTF8_REPAIRS} rows with ` +
+        'invalid UTF-8; a clean full rebuild from source is required instead of in-place repair.',
+    );
   }
 
   for (const { id, values } of pending) {
@@ -2003,19 +2083,9 @@ export const repairInvalidUtf8Rows = async (
   }
 
   if (pending.length > 0) {
-    // A VARCHAR only holds invalid UTF-8 when the store itself is damaged —
-    // every write path sanitizes (CSV) or re-encodes (params) its input. Seen
-    // in practice after an interrupted run + WAL recovery: rows kept their
-    // id/filePath while their string data pointed at an older generation's
-    // bytes, truncated mid-character. Repairing unblocks the FTS build, but
-    // the rows' *content* is still wrong, so say so instead of implying the
-    // index is now trustworthy.
     logger.warn(
       `FTS: repaired invalid UTF-8 in ${pending.length} ${tableName} row(s) ` +
-        `(${columns.join(', ')}); replaced bad bytes with U+FFFD. ` +
-        'Invalid UTF-8 in a VARCHAR means the graph store is damaged (interrupted run / ' +
-        'unsafe WAL recovery), so those rows\' content may still be wrong — run ' +
-        '`gitnexus analyze --force` to rebuild it from source.',
+        `(${columns.join(', ')}); replaced bad bytes with U+FFFD.`,
     );
   }
   return { table: tableName, columns, scanned, repaired: pending.length };
@@ -2023,10 +2093,7 @@ export const repairInvalidUtf8Rows = async (
 
 /**
  * Check that every indexed column of `tableName` is valid UTF-8 by letting the
- * engine lowercase it. `lower()` rejects invalid bytes with the same
- * `Invalid UTF-8` error the FTS stemmer raises, but running it over the whole
- * column is far cheaper than a failed index build (measured ~0.15 s per 250k
- * rows) and lets us repair before any index state is created.
+ * engine lowercase it, as a second confirmation after byte-level repair.
  *
  * Returns true for errors unrelated to encoding (missing property on a legacy
  * schema, etc.) so the subsequent `CREATE_FTS_INDEX` surfaces the real cause.
@@ -2054,24 +2121,33 @@ const textColumnsAreValidUtf8 = async (
  */
 export interface CreateFTSIndexOptions {
   /**
-   * Explicitly allow rewriting rows that contain invalid UTF-8 in place.
-   * Only the `--repair-fts` maintenance path opts in: on a normal analyze
-   * run invalid bytes in a VARCHAR mean the graph store is damaged (bad
-   * WAL recovery / interrupted write / legacy literal), and in-place
-   * replacement leaves rows with wrong content while still poisoning the
-   * FTS build. Failing fast keeps `incrementalInProgress` set so the next
-   * run (or the caller's automatic retry) performs a clean `--force`
-   * rebuild from source.
+   * Kept for backward compatibility (callers such as `--repair-fts` pass it).
+   * Byte-level pre-flight repair now runs unconditionally before every
+   * `CREATE_FTS_INDEX` so native DDL never encounters invalid UTF-8 bytes and
+   * never leaves half-built hidden `0_<index>_*` tables behind.
    */
   allowUtf8Repair?: boolean;
 }
+
+/** Probe an existing FTS index to confirm it is actually usable before caching it. */
+const verifyExistingFTSIndex = async (tableName: string, indexName: string): Promise<boolean> => {
+  try {
+    await executePrepared(
+      `CALL QUERY_FTS_INDEX('${tableName}', '${indexName}', $query, conjunctive := false) RETURN score LIMIT 1`,
+      { query: 'the' },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 export const createFTSIndex = async (
   tableName: string,
   indexName: string,
   properties: string[],
   stemmer: string = 'porter',
-  options: CreateFTSIndexOptions = {},
+  _options: CreateFTSIndexOptions = {},
 ): Promise<void> => {
   if (!conn) {
     throw new Error('LadybugDB not initialized. Call initLbug first.');
@@ -2087,31 +2163,19 @@ export const createFTSIndex = async (
     );
   }
 
-  // Pre-flight repair. A single invalid byte makes CREATE_FTS_INDEX abort
-  // *after* it has already created its internal tables, and those leftovers
-  // poison the index name for good:
-  //   Binder exception: Table: 0_<index>_appears_info already exists.
-  // They are invisible to `show_tables()` and cannot be dropped through
-  // Cypher, so the only recovery would be `analyze --force`. Repairing the
-  // rows first keeps a previously good index (unchanged files!) intact.
+  // Mandatory raw-byte pre-flight BEFORE native CREATE_FTS_INDEX (full and
+  // incremental alike). If native CREATE_FTS_INDEX aborts mid-build on bad
+  // UTF-8 it leaves hidden `0_<index>_appears_info` tables that are invisible
+  // to `show_tables()`, cannot be dropped via Cypher, and make every retry
+  // fail with `Binder exception: Table: 0_... already exists`. Handling bad
+  // rows first guarantees native DDL never sees invalid UTF-8 bytes.
+  await repairInvalidUtf8Rows(tableName, properties);
   if (!(await textColumnsAreValidUtf8(tableName, properties))) {
-    if (!options.allowUtf8Repair) {
-      throw new Error(
-        `FTS index ${tableName}.${indexName} cannot be built: stored text in ` +
-          `[${properties.join(', ')}] is not valid UTF-8. The graph store is damaged/corrupt ` +
-          '(interrupted run, WAL recovery, or legacy data); normal analyze never repairs ' +
-          'it in place because the row content would still be wrong. ' +
-          'Run `gitnexus analyze --force` to rebuild the graph store from source.',
-      );
-    }
-    const repaired = await repairInvalidUtf8Rows(tableName, properties);
-    if (repaired.repaired === 0 || !(await textColumnsAreValidUtf8(tableName, properties))) {
-      throw new Error(
-        `FTS index ${tableName}.${indexName} cannot be built: stored text in ` +
-          `[${properties.join(', ')}] is not valid UTF-8 and in-place repair made no progress. ` +
-          'Run `gitnexus analyze --force` to rebuild the graph store from source.',
-      );
-    }
+    throw new Error(
+      `graph store is damaged/corrupt: FTS index ${tableName}.${indexName} columns ` +
+        `[${properties.join(', ')}] still contain invalid UTF-8 after byte-level pre-flight repair. ` +
+        'A clean full rebuild from source is required.',
+    );
   }
 
   const propList = properties.map((p) => `'${p}'`).join(', ');
@@ -2122,16 +2186,31 @@ export const createFTSIndex = async (
     ensuredFTSIndexes.add(key);
   } catch (e: any) {
     const message = e?.message ?? '';
+    // Leftover hidden table from an earlier aborted CREATE_FTS_INDEX: cannot be
+    // dropped via Cypher, so only wiping and rebuilding the store recovers.
+    if (/\b0_\w+.*already exists/i.test(message) || /already exists.*\b0_\w+/i.test(message)) {
+      throw new Error(
+        `graph store is damaged/corrupt: leftover half-built FTS internal table for ` +
+          `${tableName}.${indexName} (${message.slice(0, 200)}). ` +
+          'A clean full rebuild from source is required.',
+      );
+    }
     // Narrow match: a poisoned index reports "Table: ... already exists",
     // which is NOT the same as an already-built index.
     if (/Index \S+ already exists/i.test(message)) {
-      ensuredFTSIndexes.add(key);
-      return;
+      if (await verifyExistingFTSIndex(tableName, indexName)) {
+        ensuredFTSIndexes.add(key);
+        return;
+      }
+      throw new Error(
+        `graph store is damaged/corrupt: FTS index ${tableName}.${indexName} already exists ` +
+          'but is inconsistent and failed QUERY_FTS_INDEX probe. A clean full rebuild is required.',
+      );
     }
     if (isInvalidUtf8Error(e)) {
       throw new Error(
-        `FTS index ${tableName}.${indexName} hit invalid UTF-8 despite the pre-flight repair. ` +
-          'Run `gitnexus analyze --force` to rebuild the graph store from source.',
+        `graph store is damaged/corrupt: FTS index ${tableName}.${indexName} hit invalid UTF-8 ` +
+          'during native build despite byte-level pre-flight repair. A clean full rebuild is required.',
       );
     }
     throw e;

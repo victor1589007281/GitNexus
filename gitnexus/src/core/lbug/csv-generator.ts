@@ -18,6 +18,7 @@ import path from 'path';
 import type { GraphNode } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 import { NodeTableName } from './schema.js';
+import { sanitizeUTF8 } from './utf8.js';
 
 /** Flush buffered rows to disk every N rows */
 const FLUSH_EVERY = 500;
@@ -26,14 +27,7 @@ const FLUSH_EVERY = 500;
 // CSV ESCAPE UTILITIES
 // ============================================================================
 
-export const sanitizeUTF8 = (str: string): string => {
-  return str
-    .replace(/\r\n/g, '\n')
-    .replace(/\r/g, '\n')
-    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
-    .replace(/[\uD800-\uDFFF]/g, '')
-    .replace(/[\uFFFE\uFFFF]/g, '');
-};
+export { sanitizeUTF8 };
 
 export const escapeCSVField = (value: string | number | undefined | null): string => {
   if (value === undefined || value === null) return '""';

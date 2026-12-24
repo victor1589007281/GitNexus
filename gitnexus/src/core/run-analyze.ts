@@ -61,6 +61,8 @@ import { generateAIContextFiles } from '../cli/ai-context.js';
 import { EMBEDDING_TABLE_NAME } from './lbug/schema.js';
 import { STALE_HASH_SENTINEL } from './lbug/schema.js';
 import { cleanQuarantinedWalSidecars } from './lbug/sidecar-recovery.js';
+import { acquireAnalyzeWriteLock } from './lbug/write-lock.js';
+import { isLbugCheckpointIoError } from './lbug/lbug-config.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -83,6 +85,46 @@ const RECOVERABLE_FAILURE_PATTERN =
 export function isRecoverableRunFailure(error: unknown): boolean {
   const detail = error instanceof Error ? error.message : String(error);
   return RECOVERABLE_FAILURE_PATTERN.test(detail);
+}
+
+/**
+ * Narrower predicate for automatic in-run wipe + full rebuild from the already
+ * computed pipeline graph. Environmental / filesystem IO failures (notably the
+ * planted `.wal.checkpoint` rename blocker in analyze-wal-checkpoint-failure,
+ * permissions, missing disk space) must NEVER trigger a destructive wipe loop —
+ * they fail immediately with their actionable recovery hint intact.
+ */
+export function isAutoRebuildableStoreError(error: unknown): boolean {
+  if (isLbugCheckpointIoError(error)) return false;
+  const detail = error instanceof Error ? error.message : String(error);
+  if (
+    /\bio exception\b|Error renaming file|Error removing directory or file|EACCES|EPERM|ENOTEMPTY|EISDIR|ENOSPC/i.test(
+      detail,
+    )
+  ) {
+    return false;
+  }
+  if (/not valid UTF-8|invalid utf-?8|store is damaged|store is corrupt/i.test(detail)) {
+    return true;
+  }
+  if (
+    /FTS index .* (?:is inconsistent|cannot be built|hit invalid)|FTS verification failed - missing indexes/i.test(
+      detail,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /drop and recreate the FTS index|leftover half-built FTS|Table:\s*0_\S+\s+already exists/i.test(
+      detail,
+    )
+  ) {
+    return true;
+  }
+  if (/checksum verification failed/i.test(detail) && !/\.wal\.checkpoint/i.test(detail)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -109,7 +151,10 @@ async function writeRunHealth(storagePath: string, record: RunHealthRecord): Pro
  * post-mortem; if they are never pruned they pile up forever and index-health
  * checks keep surfacing them as warnings even after a healthy rebuild.
  */
-async function cleanStaleQuarantinedWals(lbugPath: string, log: (msg: string) => void): Promise<void> {
+async function cleanStaleQuarantinedWals(
+  lbugPath: string,
+  log: (msg: string) => void,
+): Promise<void> {
   try {
     const deleted = await cleanQuarantinedWalSidecars(lbugPath);
     if (deleted.length > 0) {
@@ -267,6 +312,56 @@ export async function runFullAnalysis(
   options: AnalyzeOptions,
   callbacks: AnalyzeCallbacks,
 ): Promise<AnalyzeResult> {
+  const { storagePath, lbugPath } = getStoragePaths(repoPath);
+  const log = (msg: string) => callbacks.onLog?.(msg);
+
+  // Cross-process exclusive write lock covering the ENTIRE writable lifecycle:
+  // meta read → dirty-flag handling → DB open → CSV/COPY writes → FTS build →
+  // saveMeta → closeLbug. Released only AFTER closeLbug has closed the DB, so a
+  // queued second writer never opens LadybugDB while our native handle is alive.
+  const releaseLock = await acquireAnalyzeWriteLock(lbugPath, {
+    onWait: (owner, waitedMs) => {
+      if (waitedMs < 2000) {
+        log(
+          `Another gitnexus analyze process is writing this index` +
+            (owner ? ` (pid ${owner.pid} on ${owner.hostname})` : '') +
+            ' — queuing for the exclusive write lock...',
+        );
+      }
+    },
+  });
+
+  try {
+    // Clean leftover CSV staging dirs from previous SIGKILLed writers while we
+    // hold the exclusive write lock (never touch them outside the lock).
+    try {
+      const entries = await fs.readdir(storagePath);
+      for (const entry of entries) {
+        if (entry.startsWith('csv-')) {
+          await fs
+            .rm(path.join(storagePath, entry), { recursive: true, force: true })
+            .catch(() => {});
+        }
+      }
+    } catch {
+      /* best-effort */
+    }
+    return await runFullAnalysisLocked(repoPath, options, callbacks);
+  } finally {
+    try {
+      await closeLbug();
+    } catch {
+      /* best-effort: ensure DB is closed before releasing the cross-process lock */
+    }
+    await releaseLock();
+  }
+}
+
+async function runFullAnalysisLocked(
+  repoPath: string,
+  options: AnalyzeOptions,
+  callbacks: AnalyzeCallbacks,
+): Promise<AnalyzeResult> {
   const log = (msg: string) => callbacks.onLog?.(msg);
   const progress = (phase: string, percent: number, message: string) =>
     callbacks.onProgress(phase, percent, message);
@@ -375,22 +470,35 @@ export async function runFullAnalysis(
   }
 
   // ── Crash recovery: dirty flag forces full rebuild ────────────────
-  // If the previous incremental run set incrementalInProgress and didn't
-  // clear it, the on-disk index may be in a half-state. Cheapest path
-  // back to a known-good index is to wipe + rebuild from scratch.
-  if (existingMeta?.incrementalInProgress) {
+  // If a previous run (incremental OR full) crashed / was SIGKILLed before
+  // clearing its dirty flag, plain `gitnexus analyze` (without --force) must
+  // self-heal automatically by doing a clean wipe + full rebuild.
+  if (existingMeta?.incrementalInProgress || existingMeta?.fullRebuildInProgress) {
     log(
-      'Previous incremental run did not complete cleanly (incrementalInProgress flag set); ' +
-        'forcing full rebuild to restore a known-good index.',
+      existingMeta?.incrementalInProgress
+        ? 'Previous incremental run did not complete cleanly (incrementalInProgress flag set); ' +
+            'automatically running a full rebuild to restore a known-good index (no --force needed).'
+        : 'Previous full rebuild did not complete cleanly (fullRebuildInProgress flag set); ' +
+            'automatically wiping half-built index and rebuilding from scratch.',
     );
     options = { ...options, force: true };
-    // Reload meta after clearing the flag in-memory; we still want fileHashes
-    // for the post-rebuild meta carry-over, but force=true ensures the
-    // rebuild path executes.
   }
 
   // ── Early-return: already up to date ──────────────────────────────
-  if (existingMeta && !options.force && existingMeta.lastCommit === currentCommit) {
+  const lbugStorePresent = await (async () => {
+    try {
+      const s = await fs.stat(lbugPath);
+      return s.isFile() && s.size > 0;
+    } catch {
+      return false;
+    }
+  })();
+  if (
+    existingMeta &&
+    !options.force &&
+    lbugStorePresent &&
+    existingMeta.lastCommit === currentCommit
+  ) {
     // Non-git folders have currentCommit = '' — always rebuild since we can't detect changes
     if (currentCommit !== '') {
       // For git repos, even if HEAD matches lastCommit, the working tree
@@ -594,7 +702,7 @@ export async function runFullAnalysis(
   // (Bugbot review on PR #1479: a prediction that flipped post-pipeline
   // could skip the embedding cache load and then take the full-rebuild
   // path, silently losing embeddings).
-  const isIncremental =
+  let isIncremental =
     !options.force &&
     !!existingMeta &&
     existingMeta.schemaVersion === INCREMENTAL_SCHEMA_VERSION &&
@@ -603,56 +711,18 @@ export async function runFullAnalysis(
     repoHasGit &&
     allFilePaths.length > 0;
 
-  const hashDiff = isIncremental
+  let hashDiff = isIncremental
     ? diffFileHashes(newFileHashes, existingMeta!.fileHashes)
     : undefined;
-  const runMode: RunHealthRecord['mode'] = isIncremental ? 'incremental' : 'full';
-
-  // True once `incrementalInProgress` has been persisted. A failure after
-  // that point leaves the graph store potentially half-written; the flag is
-  // what makes the NEXT run force a full rebuild, so the catch block below
-  // reports it instead of letting the error look like a plain crash.
+  let runMode: RunHealthRecord['mode'] = isIncremental ? 'incremental' : 'full';
   let incrementalWriteStarted = false;
 
-  if (isIncremental && hashDiff) {
-    log(
-      `Incremental: changed=${hashDiff.changed.length}, ` +
-        `added=${hashDiff.added.length}, ` +
-        `deleted=${hashDiff.deleted.length} ` +
-        `(skipping wipe + ${
-          allFilePaths.length - hashDiff.toWrite.length
-        } unchanged file rows preserved)`,
-    );
-    // Set the dirty flag BEFORE any destructive DB mutation. Cleared on
-    // success at the meta-save step.
-    await saveMeta(storagePath, {
-      ...existingMeta!,
-      incrementalInProgress: {
-        startedAt: Date.now(),
-        toWriteCount: hashDiff.toWrite.length,
-      },
-    });
-    incrementalWriteStarted = true;
-  } else {
-    // Full rebuild path: wipe DB files first.
-    await closeLbug();
-    // `.shadow` is a checkpoint sidecar. `initLbug`'s orphan-sidecar cleanup
-    // removes it only after stat'ing the (now missing) main file, so a rebuild
-    // currently depends on that ordering to avoid opening a fresh DB against a
-    // stale shadow. Wiping it in the same pass removes the window instead of
-    // relying on it.
-    //
-    // `.wal.checkpoint` is deliberately NOT wiped here: it is only removable
-    // when it is a file (a directory planted at that path is what
-    // analyze-wal-checkpoint-failure.test.ts uses to force a rename failure),
-    // and `initLbug` already unlinks a stray archive file once the main DB is
-    // missing. The pool/open path quarantines an archive the engine rejects.
-    const lbugFiles = [
-      lbugPath,
-      `${lbugPath}.wal`,
-      `${lbugPath}.lock`,
-      `${lbugPath}.shadow`,
-    ];
+  const wipeGraphStoreFiles = async (): Promise<void> => {
+    await closeLbug().catch(() => {});
+    // `.wal.checkpoint` is deliberately NOT fs.rm'd here: only Ladybug's own
+    // startup cleanup unlinks it (and tests plant a directory there to test
+    // checkpoint IO errors).
+    const lbugFiles = [lbugPath, `${lbugPath}.wal`, `${lbugPath}.lock`, `${lbugPath}.shadow`];
     for (const f of lbugFiles) {
       try {
         await fs.rm(f, { recursive: true, force: true });
@@ -660,229 +730,295 @@ export async function runFullAnalysis(
         /* swallow */
       }
     }
-  }
+  };
 
+  // Bounded store-repair loop: attempt 0 uses incremental writeback when eligible;
+  // if the store or half-built FTS is damaged (invalid UTF-8 bytes, `0_` orphan
+  // tables, inconsistent FTS, WAL checksum damage) it wipes the DB files under
+  // the exclusive write lock and retries ONCE as a clean full rebuild from the
+  // already-computed pipeline graph — in the same run, without manual --force.
+  // Driver runs only inside the per-attempt loop below (stopped in its finally).
+  const walCheckpointDriver: WalCheckpointDriver = { stop: async () => {} } as WalCheckpointDriver;
   try {
-    await initLbug(lbugPath);
-  } catch (err) {
-    // Store-open failures (damaged WAL / corrupt graph store) happen before the
-    // main analyze try/catch below; record them too so the index-health surface
-    // can tell the UI that the last run failed and recommends a forced rebuild.
-    const recoverable = isRecoverableRunFailure(err);
-    await writeRunHealth(storagePath, {
-      ok: false,
-      at: Date.now(),
-      mode: runMode,
-      commit: currentCommit || null,
-      error: summarizeFailure(err),
-      recoverable,
-      forceRecommended: recoverable,
-    });
-    await closeLbug().catch(() => {});
-    throw err;
-  }
-
-  // Manual WAL checkpoint driver (#1741): periodically drain the WAL
-  // from JS so the un-retriable native auto-checkpoint almost never
-  // has work left to do. Failures of the manual CHECKPOINT are absorbed
-  // by the driver's bounded retry; the final un-recoverable error still
-  // surfaces via the surrounding write that follows the failed flush.
-  // Opt-out via `GITNEXUS_WAL_MANUAL_CHECKPOINT=0` (the driver itself
-  // returns a no-op handle when disabled). Analyze-only: MCP and serve
-  // paths continue to rely on the close-time CHECKPOINT in `safeClose`.
-  const walCheckpointDriver: WalCheckpointDriver = startWalCheckpointDriver();
-  try {
-    // All work after initLbug is wrapped in try/finally to ensure closeLbug()
-    // is called even if an error occurs — the module-level singleton DB handle
-    // must be released to avoid blocking subsequent invocations.
-
-    let lbugMsgCount = 0;
-    if (isIncremental && hashDiff) {
-      // ── Incremental DB writeback ───────────────────────────────────
-      // 0. Expand the writable set with transitive importers of
-      //    changed/deleted files (bounded BFS).
-      //
-      //    Reason (Bugbot/Claude review on PR #1479): when a barrel /
-      //    re-export file C changes, cross-file resolution may update
-      //    CALLS edges between two unchanged files A and B (A imports
-      //    from C, C re-exports something from B). Those refined edges
-      //    live in `ctx.graph` but would be excluded from the subgraph
-      //    if neither endpoint is in the changed set. To catch this,
-      //    files that imported (directly OR transitively, through
-      //    other unchanged intermediaries) any changed file get pulled
-      //    into the writable set so their rows are deleted + rewritten
-      //    against the refined edges.
-      //
-      //    BFS bound: MAX_IMPORTER_BFS_DEPTH. Practically sized to
-      //    catch nested barrel chains (e.g. `index.ts → submodule/index.ts
-      //    → submodule/impl.ts`) without ballooning into a near-full-
-      //    rebuild on monorepos with deep re-export pyramids. Beyond
-      //    this depth, the "incremental ≡ full-rebuild" invariant is
-      //    self-acknowledged as best-effort; `--force` remains the
-      //    escape hatch documented in GUARDRAILS.md.
-      //
-      //    `queryImporters` reads `IMPORTS` from the pre-pipeline DB
-      //    state, so the result is "files that USED TO import the
-      //    target" — exactly the set whose previously-stored edges may
-      //    no longer match what cross-file resolution produces this run.
-      const MAX_IMPORTER_BFS_DEPTH = 4;
-      const writableFiles = new Set<string>(hashDiff.toWrite);
-      const directlyChangedCount = writableFiles.size;
-
-      // Shadow-seed: for ADDED files, queryImporters returns 0 (the new
-      // file has no IMPORTS rows in the pre-pipeline DB yet). But pre-
-      // existing unchanged files may have IMPORTS edges whose module-
-      // resolution claim the newcomer can steal under standard JS/TS
-      // resolution (Bugbot review on PR #1479). For each added file we
-      // derive the shadow candidates and, if the candidate was a known
-      // file in the prior meta, seed it into the BFS frontier so its
-      // importers — surfaced via queryImporters — get their CALLS edges
-      // re-resolved against the new file. See shadow-candidates.ts for
-      // the full pattern catalogue.
-      const priorFileSet = new Set<string>(
-        existingMeta?.fileHashes ? Object.keys(existingMeta.fileHashes) : [],
-      );
-      const shadowSeed: string[] = [];
-      for (const added of hashDiff.added) {
-        for (const cand of shadowCandidatesFor(added)) {
-          if (priorFileSet.has(cand) && !writableFiles.has(cand)) {
-            shadowSeed.push(cand);
-          }
+    for (let dbAttempt = 0; dbAttempt < 2; dbAttempt++) {
+      let attemptDriver: WalCheckpointDriver | null = null;
+      try {
+        if (isIncremental && hashDiff) {
+          log(
+            `Incremental: changed=${hashDiff.changed.length}, ` +
+              `added=${hashDiff.added.length}, ` +
+              `deleted=${hashDiff.deleted.length} ` +
+              `(skipping wipe + ${allFilePaths.length - hashDiff.toWrite.length} unchanged file rows preserved)`,
+          );
+          await saveMeta(storagePath, {
+            ...existingMeta!,
+            incrementalInProgress: {
+              startedAt: Date.now(),
+              toWriteCount: hashDiff.toWrite.length,
+            },
+            fullRebuildInProgress: undefined,
+          });
+          incrementalWriteStarted = true;
+        } else {
+          await closeLbug();
+          // Mark dirty BEFORE wiping/opening so a SIGKILL mid-full-rebuild is
+          // also auto-recovered by the next plain `gitnexus analyze`.
+          await saveMeta(storagePath, {
+            ...(existingMeta ?? {}),
+            repoPath,
+            lastCommit: existingMeta?.lastCommit ?? currentCommit,
+            indexedAt: new Date().toISOString(),
+            incrementalInProgress: undefined,
+            fullRebuildInProgress: { startedAt: Date.now() },
+          });
+          await wipeGraphStoreFiles();
         }
-      }
 
-      {
-        let frontier: string[] = [...hashDiff.toWrite, ...hashDiff.deleted, ...shadowSeed];
-        for (let depth = 0; depth < MAX_IMPORTER_BFS_DEPTH && frontier.length > 0; depth++) {
-          const nextFrontier: string[] = [];
-          for (const f of frontier) {
-            try {
-              const importers = await queryImporters(f);
-              for (const i of importers) {
-                if (!writableFiles.has(i)) {
-                  writableFiles.add(i);
-                  nextFrontier.push(i);
-                }
+        try {
+          await initLbug(lbugPath);
+        } catch (err) {
+          const recoverable = isRecoverableRunFailure(err);
+          await writeRunHealth(storagePath, {
+            ok: false,
+            at: Date.now(),
+            mode: runMode,
+            commit: currentCommit || null,
+            error: summarizeFailure(err),
+            recoverable,
+            forceRecommended: recoverable,
+          });
+          await closeLbug().catch(() => {});
+          throw err;
+        }
+
+        attemptDriver = startWalCheckpointDriver();
+        // All work after initLbug is wrapped in try/finally to ensure closeLbug()
+        // is called even if an error occurs — the module-level singleton DB handle
+        // must be released to avoid blocking subsequent invocations.
+
+        let lbugMsgCount = 0;
+        if (isIncremental && hashDiff) {
+          // ── Incremental DB writeback ───────────────────────────────────
+          // 0. Expand the writable set with transitive importers of
+          //    changed/deleted files (bounded BFS).
+          //
+          //    Reason (Bugbot/Claude review on PR #1479): when a barrel /
+          //    re-export file C changes, cross-file resolution may update
+          //    CALLS edges between two unchanged files A and B (A imports
+          //    from C, C re-exports something from B). Those refined edges
+          //    live in `ctx.graph` but would be excluded from the subgraph
+          //    if neither endpoint is in the changed set. To catch this,
+          //    files that imported (directly OR transitively, through
+          //    other unchanged intermediaries) any changed file get pulled
+          //    into the writable set so their rows are deleted + rewritten
+          //    against the refined edges.
+          //
+          //    BFS bound: MAX_IMPORTER_BFS_DEPTH. Practically sized to
+          //    catch nested barrel chains (e.g. `index.ts → submodule/index.ts
+          //    → submodule/impl.ts`) without ballooning into a near-full-
+          //    rebuild on monorepos with deep re-export pyramids. Beyond
+          //    this depth, the "incremental ≡ full-rebuild" invariant is
+          //    self-acknowledged as best-effort; `--force` remains the
+          //    escape hatch documented in GUARDRAILS.md.
+          //
+          //    `queryImporters` reads `IMPORTS` from the pre-pipeline DB
+          //    state, so the result is "files that USED TO import the
+          //    target" — exactly the set whose previously-stored edges may
+          //    no longer match what cross-file resolution produces this run.
+          const MAX_IMPORTER_BFS_DEPTH = 4;
+          const writableFiles = new Set<string>(hashDiff.toWrite);
+          const directlyChangedCount = writableFiles.size;
+
+          // Shadow-seed: for ADDED files, queryImporters returns 0 (the new
+          // file has no IMPORTS rows in the pre-pipeline DB yet). But pre-
+          // existing unchanged files may have IMPORTS edges whose module-
+          // resolution claim the newcomer can steal under standard JS/TS
+          // resolution (Bugbot review on PR #1479). For each added file we
+          // derive the shadow candidates and, if the candidate was a known
+          // file in the prior meta, seed it into the BFS frontier so its
+          // importers — surfaced via queryImporters — get their CALLS edges
+          // re-resolved against the new file. See shadow-candidates.ts for
+          // the full pattern catalogue.
+          const priorFileSet = new Set<string>(
+            existingMeta?.fileHashes ? Object.keys(existingMeta.fileHashes) : [],
+          );
+          const shadowSeed: string[] = [];
+          for (const added of hashDiff.added) {
+            for (const cand of shadowCandidatesFor(added)) {
+              if (priorFileSet.has(cand) && !writableFiles.has(cand)) {
+                shadowSeed.push(cand);
               }
-            } catch {
-              /* per-file importer query failure → skip; correctness degrades on
-                 that branch, but DB stays writable. */
             }
           }
-          frontier = nextFrontier;
+
+          {
+            let frontier: string[] = [...hashDiff.toWrite, ...hashDiff.deleted, ...shadowSeed];
+            for (let depth = 0; depth < MAX_IMPORTER_BFS_DEPTH && frontier.length > 0; depth++) {
+              const nextFrontier: string[] = [];
+              for (const f of frontier) {
+                try {
+                  const importers = await queryImporters(f);
+                  for (const i of importers) {
+                    if (!writableFiles.has(i)) {
+                      writableFiles.add(i);
+                      nextFrontier.push(i);
+                    }
+                  }
+                } catch {
+                  /* per-file importer query failure → skip; correctness degrades on
+                       that branch, but DB stays writable. */
+                }
+              }
+              frontier = nextFrontier;
+            }
+          }
+          const importerExpansion = writableFiles.size - directlyChangedCount;
+          if (importerExpansion > 0) {
+            log(
+              `Incremental: +${importerExpansion} importer(s) added to writable set ` +
+                `(BFS depth ≤ ${MAX_IMPORTER_BFS_DEPTH}` +
+                (shadowSeed.length > 0 ? `, ${shadowSeed.length} shadow-seed(s)` : '') +
+                `)`,
+            );
+          }
+
+          // 1. Compute the EFFECTIVE write-set (Finding 1). Two layers,
+          //    composed:
+          //      (a) `writableFiles` — toWrite ∪ transitive importers of
+          //          changed/deleted files (the bounded BFS above, reading
+          //          IMPORTS from the pre-pipeline DB).
+          //      (b) `computeEffectiveWriteSet` — walks the NEW graph's
+          //          edges and pulls in any unchanged-side file that sits
+          //          on a writable-boundary-crossing edge (catches refined
+          //          cross-file CALLS edges that the pre-run DB couldn't
+          //          predict, e.g. a barrel re-export shifting `foo` from
+          //          B to D).
+          //    The composed set is the input to BOTH deleteNodesForFile
+          //    and extractChangedSubgraph — asymmetry between the two would
+          //    leave stale rows or PK-conflict at COPY time.
+          const effectiveWriteSet = computeEffectiveWriteSet(pipelineResult.graph, writableFiles);
+          // Deduped: deleted entries may already appear via importer-BFS
+          // expansion (queryImporters can return a now-deleted path), which
+          // would otherwise call deleteNodesForFile twice for the same file
+          // (Bugbot LOW finding on PR #1479).
+          const filesToDelete = [...new Set([...effectiveWriteSet, ...hashDiff.deleted])];
+
+          // ── Drop every FTS index before the first destructive write ────
+          //
+          //    Why: the writeback below mutates node tables directly
+          //    (`DETACH DELETE` for rewritten/dropped files, `COPY` for the
+          //    changed subgraph) and LadybugDB does not maintain the FTS
+          //    index across those writes. The index keeps documents for rows
+          //    that no longer exist, so the *next* incremental run dies on
+          //    its first delete with:
+          //      FTS index 'function_fts' is inconsistent:
+          //      document for node offset N is missing during delete
+          //    which the CLI wrapper surfaces as a bare `exit status 1`.
+          //    Dropping the indexes makes the rebuild right after the load
+          //    (createSearchFTSIndexes, phase 3) start from a consistent
+          //    state, so the corruption never accumulates.
+          //
+          //    Placement: as late as possible — the pipeline and the
+          //    importer BFS above still read from a working index, and the
+          //    window with no FTS is limited to deletes + subgraph load.
+          //    `initLbug` already loaded the FTS extension on this writable
+          //    connection; DROP_FTS_INDEX is a no-op for a missing index.
+          //    Cost (measured, 5 indexes): 0.1s to drop; the rebuild is
+          //    ~14s on a 250k-node repo / ~22s on the 865k-node linux
+          //    index, i.e. the same work a full rebuild already pays once.
+          for (const { table, indexName } of FTS_INDEXES) {
+            await dropFTSIndex(table, indexName);
+          }
+
+          for (let i = 0; i < filesToDelete.length; i++) {
+            const f = filesToDelete[i];
+            try {
+              await deleteNodesForFile(f);
+            } catch (e) {
+              if (isAutoRebuildableStoreError(e) || /invalid utf-?8/i.test(String(e))) throw e;
+              /* file may not have rows (e.g. an unparseable file) — fine */
+            }
+            if (i % 20 === 0) {
+              progress(
+                'lbug',
+                62,
+                `Removing rows for changed files (${i}/${filesToDelete.length})...`,
+              );
+            }
+          }
+          // 2. Drop graph-wide nodes (Community, Process). They'll be re-inserted
+          //    from the fresh pipeline output below. Required for the
+          //    "Leiden runs on the FULL graph" correctness invariant.
+          await deleteAllCommunitiesAndProcesses();
+
+          // 3. Extract the changed subgraph from the FULL ctx.graph and write
+          //    only that. Unchanged-file rows in the DB stay untouched. Pass
+          //    the SAME effectiveWriteSet so the subgraph and the deletes
+          //    cover identical files (asymmetry would silently corrupt).
+          const subgraph = extractChangedSubgraph(pipelineResult.graph, effectiveWriteSet);
+          await loadGraphToLbug(subgraph, pipelineResult.repoPath, storagePath, (msg) => {
+            lbugMsgCount++;
+            const pct = Math.min(84, 65 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 19));
+            progress('lbug', pct, msg);
+          });
+        } else {
+          // ── Full rebuild ───────────────────────────────────────────────
+          await loadGraphToLbug(
+            pipelineResult.graph,
+            pipelineResult.repoPath,
+            storagePath,
+            (msg) => {
+              lbugMsgCount++;
+              const pct = Math.min(84, 60 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 24));
+              progress('lbug', pct, msg);
+            },
+          );
+        }
+
+        // ── Phase 3: FTS (85–90%) ─────────────────────────────────────────
+        progress('fts', 85, 'Creating search indexes...');
+        await createSearchFTSIndexes({
+          onIndexStart: options.verbose
+            ? (table, indexName) => log(`FTS: creating ${table}.${indexName}`)
+            : undefined,
+          onIndexReady: options.verbose
+            ? (table, indexName) => log(`FTS: ready ${table}.${indexName}`)
+            : undefined,
+        });
+        const missingIndexNames = await verifySearchFTSIndexes(executeQuery);
+        if (missingIndexNames.length > 0) {
+          throw new Error(
+            `FTS verification failed - missing indexes after analyze: ${missingIndexNames.join(', ')}. ` +
+              'Check FTS extension availability, then retry `gitnexus analyze --force` for a full rebuild.',
+          );
+        }
+        progress('fts', 90, 'Search indexes ready');
+      } catch (err) {
+        if (attemptDriver) {
+          await attemptDriver.stop().catch(() => {});
+        }
+        await closeLbug().catch(() => {});
+        if (dbAttempt === 0 && isAutoRebuildableStoreError(err)) {
+          log(
+            'Detected damaged graph store or half-built FTS indexes (' +
+              summarizeFailure(err) +
+              '). Automatically wiping and rebuilding the full index from source (no manual --force needed)...',
+          );
+          isIncremental = false;
+          hashDiff = undefined;
+          runMode = 'full';
+          incrementalWriteStarted = false;
+          options = { ...options, force: true };
+          continue;
+        }
+        throw err;
+      } finally {
+        if (attemptDriver) {
+          await attemptDriver.stop().catch(() => {});
         }
       }
-      const importerExpansion = writableFiles.size - directlyChangedCount;
-      if (importerExpansion > 0) {
-        log(
-          `Incremental: +${importerExpansion} importer(s) added to writable set ` +
-            `(BFS depth ≤ ${MAX_IMPORTER_BFS_DEPTH}` +
-            (shadowSeed.length > 0 ? `, ${shadowSeed.length} shadow-seed(s)` : '') +
-            `)`,
-        );
-      }
-
-      // 1. Compute the EFFECTIVE write-set (Finding 1). Two layers,
-      //    composed:
-      //      (a) `writableFiles` — toWrite ∪ transitive importers of
-      //          changed/deleted files (the bounded BFS above, reading
-      //          IMPORTS from the pre-pipeline DB).
-      //      (b) `computeEffectiveWriteSet` — walks the NEW graph's
-      //          edges and pulls in any unchanged-side file that sits
-      //          on a writable-boundary-crossing edge (catches refined
-      //          cross-file CALLS edges that the pre-run DB couldn't
-      //          predict, e.g. a barrel re-export shifting `foo` from
-      //          B to D).
-      //    The composed set is the input to BOTH deleteNodesForFile
-      //    and extractChangedSubgraph — asymmetry between the two would
-      //    leave stale rows or PK-conflict at COPY time.
-      const effectiveWriteSet = computeEffectiveWriteSet(pipelineResult.graph, writableFiles);
-      // Deduped: deleted entries may already appear via importer-BFS
-      // expansion (queryImporters can return a now-deleted path), which
-      // would otherwise call deleteNodesForFile twice for the same file
-      // (Bugbot LOW finding on PR #1479).
-      const filesToDelete = [...new Set([...effectiveWriteSet, ...hashDiff.deleted])];
-
-      // ── Drop every FTS index before the first destructive write ────
-      //
-      //    Why: the writeback below mutates node tables directly
-      //    (`DETACH DELETE` for rewritten/dropped files, `COPY` for the
-      //    changed subgraph) and LadybugDB does not maintain the FTS
-      //    index across those writes. The index keeps documents for rows
-      //    that no longer exist, so the *next* incremental run dies on
-      //    its first delete with:
-      //      FTS index 'function_fts' is inconsistent:
-      //      document for node offset N is missing during delete
-      //    which the CLI wrapper surfaces as a bare `exit status 1`.
-      //    Dropping the indexes makes the rebuild right after the load
-      //    (createSearchFTSIndexes, phase 3) start from a consistent
-      //    state, so the corruption never accumulates.
-      //
-      //    Placement: as late as possible — the pipeline and the
-      //    importer BFS above still read from a working index, and the
-      //    window with no FTS is limited to deletes + subgraph load.
-      //    `initLbug` already loaded the FTS extension on this writable
-      //    connection; DROP_FTS_INDEX is a no-op for a missing index.
-      //    Cost (measured, 5 indexes): 0.1s to drop; the rebuild is
-      //    ~14s on a 250k-node repo / ~22s on the 865k-node linux
-      //    index, i.e. the same work a full rebuild already pays once.
-      for (const { table, indexName } of FTS_INDEXES) {
-        await dropFTSIndex(table, indexName);
-      }
-
-      for (let i = 0; i < filesToDelete.length; i++) {
-        const f = filesToDelete[i];
-        try {
-          await deleteNodesForFile(f);
-        } catch {
-          /* file may not have rows (e.g. an unparseable file) — fine */
-        }
-        if (i % 20 === 0) {
-          progress('lbug', 62, `Removing rows for changed files (${i}/${filesToDelete.length})...`);
-        }
-      }
-      // 2. Drop graph-wide nodes (Community, Process). They'll be re-inserted
-      //    from the fresh pipeline output below. Required for the
-      //    "Leiden runs on the FULL graph" correctness invariant.
-      await deleteAllCommunitiesAndProcesses();
-
-      // 3. Extract the changed subgraph from the FULL ctx.graph and write
-      //    only that. Unchanged-file rows in the DB stay untouched. Pass
-      //    the SAME effectiveWriteSet so the subgraph and the deletes
-      //    cover identical files (asymmetry would silently corrupt).
-      const subgraph = extractChangedSubgraph(pipelineResult.graph, effectiveWriteSet);
-      await loadGraphToLbug(subgraph, pipelineResult.repoPath, storagePath, (msg) => {
-        lbugMsgCount++;
-        const pct = Math.min(84, 65 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 19));
-        progress('lbug', pct, msg);
-      });
-    } else {
-      // ── Full rebuild ───────────────────────────────────────────────
-      await loadGraphToLbug(pipelineResult.graph, pipelineResult.repoPath, storagePath, (msg) => {
-        lbugMsgCount++;
-        const pct = Math.min(84, 60 + Math.round((lbugMsgCount / (lbugMsgCount + 10)) * 24));
-        progress('lbug', pct, msg);
-      });
+      break;
     }
-
-    // ── Phase 3: FTS (85–90%) ─────────────────────────────────────────
-    progress('fts', 85, 'Creating search indexes...');
-    await createSearchFTSIndexes({
-      onIndexStart: options.verbose
-        ? (table, indexName) => log(`FTS: creating ${table}.${indexName}`)
-        : undefined,
-      onIndexReady: options.verbose
-        ? (table, indexName) => log(`FTS: ready ${table}.${indexName}`)
-        : undefined,
-    });
-    const missingIndexNames = await verifySearchFTSIndexes(executeQuery);
-    if (missingIndexNames.length > 0) {
-      throw new Error(
-        `FTS verification failed - missing indexes after analyze: ${missingIndexNames.join(', ')}. ` +
-          'Check FTS extension availability, then retry `gitnexus analyze --force` for a full rebuild.',
-      );
-    }
-    progress('fts', 90, 'Search indexes ready');
 
     // ── Phase 3.5: Re-insert cached embeddings ────────────────────────
     // Runs on BOTH the full-rebuild path and the incremental path:
@@ -1086,6 +1222,7 @@ export async function runFullAnalysis(
       schemaVersion: hasGitDir(repoPath) ? INCREMENTAL_SCHEMA_VERSION : undefined,
       fileHashes: hasGitDir(repoPath) ? newFileHashesRecord : undefined,
       incrementalInProgress: undefined as { startedAt: number; toWriteCount: number } | undefined,
+      fullRebuildInProgress: undefined as { startedAt: number } | undefined,
     };
     await saveMeta(storagePath, meta);
 
@@ -1188,9 +1325,9 @@ export async function runFullAnalysis(
     if (incrementalWriteStarted) {
       const detail = err instanceof Error ? err.message : String(err);
       log(
-        'Incremental writeback failed — the graph store may be half-written and ' +
-          '`incrementalInProgress` is still set. The next `gitnexus analyze` run will ' +
-          `force a full rebuild to restore a known-good index. Cause: ${detail}`,
+        'Index writeback failed — the graph store may be half-written and a dirty ' +
+          'in-progress flag is set in meta.json. The next plain `gitnexus analyze` run will ' +
+          `automatically force a full rebuild to restore a known-good index. Cause: ${detail}`,
       );
     }
     // Ensure LadybugDB is closed even on error. Stop the driver first

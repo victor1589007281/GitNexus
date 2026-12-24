@@ -99,6 +99,14 @@ export interface RepoMeta {
     /** Number of files in the writable set, for diagnostic logs. */
     toWriteCount: number;
   };
+  /**
+   * Full-rebuild dirty marker, persisted BEFORE wiping `lbug` files and
+   * cleared on success. A plain `gitnexus analyze` seeing this flag treats it
+   * like `incrementalInProgress`: automatic `--force`-equivalent full rebuild.
+   */
+  fullRebuildInProgress?: {
+    startedAt: number;
+  };
 }
 
 /**

@@ -25,6 +25,9 @@ import {
   isWalCorruptionError,
   WAL_RECOVERY_SUGGESTION,
 } from './lbug-config.js';
+import { deepSanitizeParams } from './utf8.js';
+import { isAnalyzeWriteLockHeld } from './write-lock.js';
+import { onCoreDbClosed } from './db-lifecycle-events.js';
 import {
   isMissingFsError,
   isMissingShadowSidecarError,
@@ -85,6 +88,8 @@ interface PoolEntry {
   dbPath: string;
   /** Set to true when the pool entry is closed — checkin will close orphaned connections */
   closed: boolean;
+  /** Resolver fired once the last checked-out connection returns to a closed entry */
+  onIdleClose?: () => void;
 }
 
 const pool = new Map<string, PoolEntry>();
@@ -204,49 +209,73 @@ function evictLRU(): void {
 }
 
 /**
+ * Async teardown tasks (closing native connections and Databases) tracked so
+ * a subsequent `initLbug` / `initLbugWithDb` on the same `dbPath` can await
+ * handle release before reopening. Without this, fire-and-forget `db.close()`
+ * races `new Database(samePath)` and leaves two native databases on one file.
+ */
+const closingTasks = new Set<Promise<void>>();
+
+function trackClosing(task: Promise<void>): void {
+  closingTasks.add(task);
+  void task.finally(() => {
+    closingTasks.delete(task);
+  });
+}
+
+async function awaitPendingCloses(): Promise<void> {
+  while (closingTasks.size > 0) {
+    await Promise.all([...closingTasks].map((p) => p.catch(() => {})));
+  }
+}
+
+/**
  * Remove a repo from the pool, close its connections, and release its
  * shared Database ref.  Only closes the Database when no other repoIds
  * reference it (refCount === 0).
+ *
+ * Pool map removal and listener notification are synchronous (callers rely
+ * on `isLbugReady(repoId)` flipping immediately). Native connection and
+ * Database closes are awaited asynchronously via `closingTasks`, and the
+ * shared Database is only closed after all borrowed connections have been
+ * returned and closed — never while a query is still executing on it.
  */
 function closeOne(repoId: string): void {
   const entry = pool.get(repoId);
   if (!entry) return;
 
   entry.closed = true;
+  pool.delete(repoId);
 
-  // Close available connections — fire-and-forget with .catch() to prevent
-  // unhandled rejections.  Native close() returns Promise<void> but can crash
-  // the N-API destructor on macOS/Windows; deferring to process exit lets
-  // dangerouslyIgnoreUnhandledErrors absorb the crash.
-  for (const conn of entry.available) {
-    conn.close().catch(() => {});
-  }
-  entry.available.length = 0;
+  const availableConns = entry.available.splice(0, entry.available.length);
+  const availClosePromises = availableConns.map((conn) => conn.close().catch(() => {}));
 
-  // Checked-out connections can't be closed here — they're in-flight.
-  // The checkin() function detects entry.closed and closes them on return.
+  const whenBorrowedDrained =
+    entry.checkedOut === 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          entry.onIdleClose = resolve;
+        });
 
-  // Only close the Database when no other repoIds reference it.
-  // External databases (injected via initLbugWithDb) are never closed here —
-  // the core adapter owns them and handles their lifecycle.
-  const shared = dbCache.get(entry.dbPath);
-  if (shared) {
-    shared.refCount--;
-    if (shared.refCount === 0) {
-      if (shared.external) {
-        // External databases are owned by the core adapter — don't close
-        // or remove from cache.  Keep the entry so future initLbug() calls
-        // for the same dbPath reuse it instead of hitting a file lock.
-        shared.refCount = 0;
-        shared.ftsLoaded = false;
-      } else {
-        shared.db.close().catch(() => {});
+  const task = (async () => {
+    await Promise.all(availClosePromises);
+    await whenBorrowedDrained;
+
+    const shared = dbCache.get(entry.dbPath);
+    if (shared && shared.db === entry.db) {
+      shared.refCount--;
+      if (shared.refCount <= 0) {
+        // Remove from cache for BOTH pool-owned and external DBs: keeping an
+        // external entry whose core Database was closed caused pool-adapter
+        // to hand out connections on a closed native Database (segfault).
         dbCache.delete(entry.dbPath);
+        if (!shared.external) {
+          await shared.db.close().catch(() => {});
+        }
       }
     }
-  }
-
-  pool.delete(repoId);
+  })();
+  trackClosing(task);
 
   // Notify listeners AFTER the pool entry is gone so any cache-invalidation
   // they perform is consistent with `isLbugReady(repoId) === false`.
@@ -258,6 +287,22 @@ function closeOne(repoId: string): void {
     }
   }
 }
+
+// If the core adapter (lbug-adapter.ts safeClose) closes a Database that the
+// pool is sharing via initLbugWithDb, immediately tear down pool entries that
+// reference it so no query ever runs against a closed Database.
+onCoreDbClosed((closedDb) => {
+  for (const [repoId, entry] of [...pool.entries()]) {
+    if (entry.db === closedDb) {
+      closeOne(repoId);
+    }
+  }
+  for (const [dbPath, shared] of [...dbCache.entries()]) {
+    if (shared.db === closedDb) {
+      dbCache.delete(dbPath);
+    }
+  }
+});
 
 /**
  * Create a new Connection from a repo's Database.
@@ -329,6 +374,21 @@ const poolSidecarLogger = {
 type TryQuarantineResult = { kind: 'quarantined'; path: string } | { kind: 'peer-handled' };
 
 /**
+ * Guard every sidecar-rename and writable-shadow-replay path in the pool:
+ * a read-only pool reader must NEVER rename `.wal` / `.wal.checkpoint` or
+ * open a writable Database to replay shadow pages while an `analyze` writer
+ * (in another process, or this one) holds the exclusive analyze write lock.
+ */
+async function assertNoActiveAnalyzeWriter(dbPath: string, action: string): Promise<void> {
+  if (await isAnalyzeWriteLockHeld(dbPath, { excludePid: process.pid })) {
+    throw new Error(
+      `GitNexus: refusing to ${action} for ${dbPath}: Could not set lock — another gitnexus ` +
+        'analyze process holds the exclusive write lock on this index. Retry after it finishes.',
+    );
+  }
+}
+
+/**
  * Pool-local quarantine guard that tolerates the concurrent-peer race the
  * direct adapter does NOT face (the direct adapter holds `acquireInitLock`,
  * a cross-process file lock, around its quarantine calls — so any ENOENT
@@ -352,6 +412,7 @@ async function tryQuarantineForMissingShadow(
   dbPath: string,
   opts: { reason: string },
 ): Promise<TryQuarantineResult> {
+  await assertNoActiveAnalyzeWriter(dbPath, 'quarantine WAL for missing shadow');
   try {
     const quarantinePath = await quarantineWalForMissingShadow(dbPath, {
       logger: poolSidecarLogger,
@@ -389,6 +450,7 @@ async function probeDatabaseForShadowReplay(db: lbug.Database): Promise<void> {
 }
 
 async function replayShadowPagesWithWritableOpen(dbPath: string): Promise<void> {
+  await assertNoActiveAnalyzeWriter(dbPath, 'replay shadow pages via writable open');
   let db: lbug.Database | undefined;
   try {
     db = createLbugDatabase(lbug, dbPath, { throwOnWalReplayFailure: false });
@@ -414,7 +476,10 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
     await preflightLbugSidecars(dbPath, {
       mode: 'read-only',
       logger: poolSidecarLogger,
-      allowQuarantine: true,
+      // Never quarantine WAL sidecars from a pool open: preflight renames race
+      // active writers. Reactive quarantine below is separately guarded by
+      // assertNoActiveAnalyzeWriter and only runs when no analyze lock is held.
+      allowQuarantine: false,
     });
 
     // ── Strict-first open ────────────────────────────────────────────────────
@@ -448,6 +513,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
         // quarantine in `doInitLbug` cannot clean up. Move it aside and retry
         // strictly; if there is no archive, rethrow so that existing reactive
         // path quarantines the live WAL instead.
+        await assertNoActiveAnalyzeWriter(dbPath, 'quarantine archived WAL checkpoint');
         const moved = await quarantineUnusableWalCheckpointArchive(dbPath, {
           logger: poolSidecarLogger,
           reason: 'the engine rejected it with a WAL checksum error',
@@ -518,6 +584,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
  * Used when the initial open fails with a WAL corruption error.
  */
 async function tryQuarantineAndReopen(dbPath: string, repoId: string): Promise<lbug.Database> {
+  await assertNoActiveAnalyzeWriter(dbPath, 'quarantine WAL and reopen');
   const walPath = dbPath + '.wal';
   const quarantineName = `${walPath}.corrupt.${Date.now()}-${Math.random().toString(36).slice(2)}`;
   try {
@@ -581,6 +648,7 @@ async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
   }
 
   evictLRU();
+  await awaitPendingCloses();
 
   // Reuse an existing native Database if another repoId already opened this path.
   // This prevents buffer manager exhaustion from multiple mmap regions on the same file.
@@ -715,17 +783,21 @@ export async function initLbugWithDb(
   dbPath: string,
 ): Promise<void> {
   const existing = pool.get(repoId);
-  if (existing) {
+  if (existing && existing.db === existingDb) {
     existing.lastUsed = Date.now();
     return;
   }
+  if (existing) {
+    closeOne(repoId);
+  }
+  await awaitPendingCloses();
 
   // Register in dbCache with external: true so other initLbug() calls
   // for the same dbPath reuse this Database instead of trying to open
   // a new one (which would fail with a file lock error).
   // closeOne() respects the external flag and skips db.close().
   let shared = dbCache.get(dbPath);
-  if (!shared) {
+  if (!shared || (shared.db !== existingDb && shared.refCount <= 0)) {
     shared = { db: existingDb, refCount: 0, ftsLoaded: false, external: true };
     dbCache.set(dbPath, shared);
   }
@@ -773,22 +845,27 @@ export async function initLbugWithDb(
  * If all connections are busy and at cap, queues the caller until one is returned.
  */
 function checkout(entry: PoolEntry): Promise<lbug.Connection> {
+  if (entry.closed) {
+    return Promise.reject(new Error('Connection pool entry is closed'));
+  }
   // Fast path: grab an available connection
   if (entry.available.length > 0) {
     entry.checkedOut++;
     return Promise.resolve(entry.available.pop()!);
   }
 
-  // Pool was pre-warmed to MAX_CONNS_PER_REPO during init.  If we're here
-  // with fewer total connections, something leaked — surface the bug rather
-  // than silently creating a connection (which would silence stdout mid-query).
+  // If retired timed-out connections temporarily reduced the live pool size
+  // below the pre-warm cap, create a replacement rather than failing with an
+  // integrity error or handing out a still-busy native Connection.
   const totalConns = entry.available.length + entry.checkedOut;
   if (totalConns < MAX_CONNS_PER_REPO) {
-    throw new Error(
-      `Connection pool integrity error: expected ${MAX_CONNS_PER_REPO} ` +
-        `connections but found ${totalConns} (${entry.available.length} available, ` +
-        `${entry.checkedOut} checked out)`,
-    );
+    try {
+      const fresh = createConnection(entry.db);
+      entry.checkedOut++;
+      return Promise.resolve(fresh);
+    } catch (err) {
+      return Promise.reject(err);
+    }
   }
 
   // At capacity — queue the caller with a timeout.
@@ -820,7 +897,22 @@ function checkout(entry: PoolEntry): Promise<lbug.Connection> {
 function checkin(entry: PoolEntry, conn: lbug.Connection): void {
   if (entry.closed) {
     // Pool entry was deleted during checkout — close the orphaned connection
-    conn.close().catch(() => {});
+    // before the Database itself is closed. Keep `checkedOut` elevated until
+    // native `conn.close()` completes so `whenBorrowedDrained` (and therefore
+    // `shared.db.close()`) cannot run while a connection handle is still closing.
+    trackClosing(
+      conn
+        .close()
+        .catch(() => {})
+        .then(() => {
+          entry.checkedOut = Math.max(0, entry.checkedOut - 1);
+          if (entry.checkedOut === 0 && entry.onIdleClose) {
+            const resolveIdle = entry.onIdleClose;
+            entry.onIdleClose = undefined;
+            resolveIdle();
+          }
+        }),
+    );
     return;
   }
   if (entry.waiters.length > 0) {
@@ -828,9 +920,53 @@ function checkin(entry: PoolEntry, conn: lbug.Connection): void {
     const waiter = entry.waiters.shift()!;
     waiter(conn);
   } else {
-    entry.checkedOut--;
+    entry.checkedOut = Math.max(0, entry.checkedOut - 1);
     entry.available.push(conn);
   }
+}
+
+/**
+ * Retire a connection whose native work did not finish before our timeout.
+ * A timed-out native query is STILL executing on its Connection; returning
+ * that Connection to `available` lets the next query run concurrently on the
+ * same non-thread-safe handle → `double free` / heap corruption.
+ */
+function retireConnection(
+  entry: PoolEntry,
+  conn: lbug.Connection,
+  underlyingWork: Promise<unknown>,
+): void {
+  // Keep `checkedOut` elevated until the in-flight native query has settled and
+  // `conn.close()` has completed — both for `checkout` capacity accounting and
+  // so `closeOne` never closes `shared.db` underneath a live query/connection.
+  trackClosing(
+    underlyingWork
+      .catch(() => {})
+      .then(() => conn.close())
+      .catch(() => {})
+      .then(() => {
+        entry.checkedOut = Math.max(0, entry.checkedOut - 1);
+        if (entry.closed) {
+          if (entry.checkedOut === 0 && entry.onIdleClose) {
+            const resolveIdle = entry.onIdleClose;
+            entry.onIdleClose = undefined;
+            resolveIdle();
+          }
+          return;
+        }
+        // Replenish an idle connection if capacity was lost, waking waiters.
+        if (entry.waiters.length > 0) {
+          try {
+            const fresh = createConnection(entry.db);
+            entry.checkedOut++;
+            const waiter = entry.waiters.shift()!;
+            waiter(fresh);
+          } catch {
+            /* best-effort replenishment */
+          }
+        }
+      }),
+  );
 }
 
 /**
@@ -869,16 +1005,45 @@ export const executeParameterized = async (
   const conn = await checkout(entry);
   silenceStdout();
   activeQueryCount++;
+  let finished = false;
+  let retired = false;
+  const safeParams = deepSanitizeParams(params ?? {});
   try {
-    const stmt = await withTimeout(conn.prepare(cypher), QUERY_TIMEOUT_MS, 'Prepare');
-    if (!stmt.isSuccess()) {
-      const errMsg = await stmt.getErrorMessage();
-      throw new Error(`Prepare failed: ${errMsg}`);
+    const runWork = (async (): Promise<any[]> => {
+      const stmt = await conn.prepare(cypher);
+      if (!stmt.isSuccess()) {
+        const errMsg = await stmt.getErrorMessage();
+        throw new Error(`Prepare failed: ${errMsg}`);
+      }
+      const queryResult = await conn.execute(stmt, safeParams);
+      const results = Array.isArray(queryResult) ? queryResult : [queryResult];
+      let rows: any[] = [];
+      try {
+        rows = await results[0].getAll();
+      } finally {
+        for (const r of results) {
+          try {
+            await r.close?.();
+          } catch {
+            /* already closed */
+          }
+        }
+      }
+      return rows;
+    })();
+    void runWork.catch(() => {}); // observed below (and by timeout branch)
+    const trackedWork = runWork.finally(() => {
+      finished = true;
+    });
+    try {
+      return await withTimeout(trackedWork, QUERY_TIMEOUT_MS, 'Query');
+    } catch (err) {
+      if (!finished) {
+        retired = true;
+        retireConnection(entry, conn, trackedWork);
+      }
+      throw err;
     }
-    const queryResult = await withTimeout(conn.execute(stmt, params), QUERY_TIMEOUT_MS, 'Execute');
-    const result = Array.isArray(queryResult) ? queryResult[0] : queryResult;
-    const rows = await result.getAll();
-    return rows;
   } catch (err) {
     if (isReadOnlyDbError(err)) {
       throw new Error('Write operations are not allowed. The pool adapter is read-only.');
@@ -887,7 +1052,7 @@ export const executeParameterized = async (
   } finally {
     activeQueryCount--;
     restoreStdout();
-    checkin(entry, conn);
+    if (!retired) checkin(entry, conn);
   }
 };
 
@@ -895,10 +1060,13 @@ export const executeParameterized = async (
  * Close one or all repo pools.
  * If repoId is provided, close only that repo's connections.
  * If omitted, close all repos.
+ * Resolves only after native connections and owned Databases have closed,
+ * so callers can immediately reopen the same path safely.
  */
 export const closeLbug = async (repoId?: string): Promise<void> => {
   if (repoId) {
     closeOne(repoId);
+    await awaitPendingCloses();
     return;
   }
 
@@ -910,6 +1078,7 @@ export const closeLbug = async (repoId?: string): Promise<void> => {
     clearInterval(idleTimer);
     idleTimer = null;
   }
+  await awaitPendingCloses();
 };
 
 /**
