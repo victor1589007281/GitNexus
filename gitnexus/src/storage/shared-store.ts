@@ -140,6 +140,17 @@ const resolveIdentity = (
   if (isSharedStoreDisabled(env)) return null;
   const commonDir = readCommonDir(path.resolve(checkoutPath));
   if (!commonDir || !hasLinkedWorktrees(commonDir)) return null;
+  // A checkout whose `.gitnexus` is a symlink is using externally managed
+  // storage (for example a centralized CodeIntel index directory). Keep
+  // writing through that symlink instead of moving the index into the shared
+  // sibling store, which would silently orphan the external index.
+  try {
+    if (fs.lstatSync(path.join(path.resolve(checkoutPath), GITNEXUS_DIR)).isSymbolicLink()) {
+      return null;
+    }
+  } catch {
+    /* missing .gitnexus is the normal case for a fresh shared-store checkout */
+  }
   // `<repo>/.git` keys on `<repo>` for a readable name; a bare common dir
   // (`repo.git`) keys on itself. Both hash the canonical absolute path.
   const canonicalCheckout = path.basename(commonDir) === '.git' ? path.dirname(commonDir) : null;
