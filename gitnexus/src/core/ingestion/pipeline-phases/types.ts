@@ -14,10 +14,12 @@
  *  - Each phase is independently testable with mocked inputs
  */
 
+import type { GraphEmitControl } from '../../lbug/graph-emit-sink.js';
 import type { KnowledgeGraph } from '../../graph/types.js';
 import type { PipelineProgress } from 'gitnexus-shared';
 import type { PipelineOptions } from '../pipeline.js';
-import type { CheckpointStore } from '../../../storage/checkpoint-store.js';
+import type { PhaseMetrics } from '../observability/phase-metrics.js';
+import type { PipelineTracer } from '../observability/pipeline-trace.js';
 
 // ── Shared context ─────────────────────────────────────────────────────────
 
@@ -33,8 +35,21 @@ export interface PipelineContext {
   readonly options?: PipelineOptions;
   /** Pipeline start timestamp (for elapsed-time logging). */
   readonly pipelineStart: number;
-  /** Checkpoint store for phase-level resume. Undefined when checkpointing is disabled. */
-  readonly checkpointStore?: CheckpointStore;
+  /**
+   * Streamed structural emit (#2680), present only when `streamGraphEmit` is on.
+   * `parse` calls `beginStreaming()` at its start; `pruneLocalSymbols` consults
+   * `hasStreamedSemanticEdge()`. Absent ⇒ everything stays in the graph.
+   */
+  readonly graphEmit?: GraphEmitControl;
+  /** Exact source hashes supplied to worker parsing or cache replay. */
+  readonly recordSourceHash?: (filePath: string, hash: string) => void;
+  /**
+   * Optional pipeline tracer. When present, the runner emits one span per
+   * phase (tagged with duration, status, and errors) and attaches a
+   * per-phase {@link PhaseMetrics} snapshot to each result. Off by default:
+   * absent ⇒ no spans, no metrics collectors, no timers.
+   */
+  readonly tracer?: PipelineTracer;
 }
 
 // ── Phase result wrapper ───────────────────────────────────────────────────
@@ -47,6 +62,8 @@ export interface PhaseResult<T> {
   readonly output: T;
   /** Wall-clock duration in milliseconds. */
   readonly durationMs: number;
+  /** Observability snapshot — present only when the context carries a tracer. */
+  readonly metrics?: PhaseMetrics;
 }
 
 // ── Phase definition ───────────────────────────────────────────────────────
@@ -75,20 +92,6 @@ export interface PipelinePhase<TOutput = unknown> {
    * @returns      The phase's typed output
    */
   execute(ctx: PipelineContext, deps: ReadonlyMap<string, PhaseResult<unknown>>): Promise<TOutput>;
-
-  /**
-   * Optional: serialize this phase's output to a JSON-safe plain object.
-   * Called by the checkpoint store after the phase completes.
-   * When absent, the runner uses JSON.stringify with mapReplacer directly.
-   */
-  serializeOutput?(output: TOutput): unknown;
-
-  /**
-   * Optional: reconstruct this phase's output from its serialized form.
-   * Called by the checkpoint store when resuming a pipeline run.
-   * Must be provided if {@link serializeOutput} is provided.
-   */
-  deserializeOutput?(serialized: unknown): TOutput;
 }
 
 /**
@@ -113,24 +116,6 @@ export function getPhaseOutput<T>(
   const result = deps.get(phaseName);
   if (!result) {
     throw new Error(`Phase '${phaseName}' not found in resolved dependencies`);
-  }
-  return result.output as T;
-}
-
-/**
- * Optional variant of {@link getPhaseOutput}.
- *
- * Returns `undefined` when the phase is missing instead of throwing.
- * Use this for defensive result extraction when a phase may have been
- * skipped (e.g. via `skipGraphPhases` or `skipScopeResolution`).
- */
-export function getPhaseOutputOptional<T>(
-  deps: ReadonlyMap<string, PhaseResult<unknown>>,
-  phaseName: string,
-): T | undefined {
-  const result = deps.get(phaseName);
-  if (!result) {
-    return undefined;
   }
   return result.output as T;
 }

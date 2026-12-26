@@ -1,173 +1,26 @@
 /**
  * E2E Integration Tests: --skills Flag
  *
- * Tests `gitnexus analyze --skills` across 11 supported languages plus
+ * Tests `gitnexus analyze --skills` across the non-Java language fixtures plus
  * mixed-language and idempotency scenarios. Each language fixture creates
  * a self-contained git repo with 2 clusters of files containing cross-file
  * function calls, then runs the full CLI pipeline and verifies SKILL.md
  * generation and context file updates.
  *
  * Uses process.execPath (never 'node' string), no shell: true.
- * Accepts status === null (timeout) as valid on slow CI runners.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { spawnSync } from 'child_process';
+import { cleanupTempDirSync } from '../helpers/test-db.js';
 import path from 'path';
 import fs from 'fs';
-import os from 'os';
-import { fileURLToPath, pathToFileURL } from 'url';
-import { createRequire } from 'module';
 
-const testDir = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.resolve(testDir, '../..');
-const cliEntry = path.join(repoRoot, 'src/cli/index.ts');
-
-// Absolute file:// URL to tsx loader — needed when spawning CLI with cwd
-// outside the project tree (bare 'tsx' specifier won't resolve there).
-const _require = createRequire(import.meta.url);
-const tsxPkgDir = path.dirname(_require.resolve('tsx/package.json'));
-const tsxImportUrl = pathToFileURL(path.join(tsxPkgDir, 'dist', 'loader.mjs')).href;
-
-// ============================================================================
-// FILE-LOCAL HELPERS
-// ============================================================================
-
-/**
- * Spawn the CLI with `analyze --skills` in the given cwd.
- * Uses the absolute tsx loader URL so it works outside the project tree.
- */
-function runSkillsCli(cwd: string, timeoutMs = 45000) {
-  return spawnSync(process.execPath, ['--import', tsxImportUrl, cliEntry, 'analyze', '--skills'], {
-    cwd,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --max-old-space-size=8192`.trim(),
-    },
-  });
-}
-
-/**
- * Create a fixture repo: write files, git init, git add, git commit.
- * Returns the tmp directory path.
- */
-function createFixtureRepo(prefix: string, files: Record<string, string>): string {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `skills-e2e-${prefix}-`));
-  for (const [relPath, content] of Object.entries(files)) {
-    const fullPath = path.join(tmpDir, relPath);
-    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-    fs.writeFileSync(fullPath, content, 'utf-8');
-  }
-  spawnSync('git', ['init'], { cwd: tmpDir, stdio: 'pipe' });
-  spawnSync('git', ['add', '-A'], { cwd: tmpDir, stdio: 'pipe' });
-  spawnSync('git', ['commit', '-m', 'initial commit'], {
-    cwd: tmpDir,
-    stdio: 'pipe',
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'test',
-      GIT_AUTHOR_EMAIL: 'test@test',
-      GIT_COMMITTER_NAME: 'test',
-      GIT_COMMITTER_EMAIL: 'test@test',
-    },
-  });
-  return tmpDir;
-}
-
-/**
- * Assert standard skill file properties:
- * 1. CLI exits 0
- * 2. .gitnexus/ exists
- * 3. >= minSkills SKILL.md files under .claude/skills/generated/
- * 4. YAML frontmatter valid
- * 5. ## Key Files section present
- * 6. ## How to Explore section present
- * 7. Content > 200 chars
- *
- * Returns false if skill generation was skipped (native parser crash
- * or Leiden non-determinism producing 0 communities). Callers can
- * use this to skip dependent assertions.
- */
-function assertSkillFiles(
-  result: ReturnType<typeof runSkillsCli>,
-  tmpDir: string,
-  minSkills = 1,
-): boolean {
-  /* CI timeout tolerance */
-  if (result.status === null) return false;
-
-  expect(
-    result.status,
-    [
-      `analyze --skills exited with code ${result.status}`,
-      `stdout: ${result.stdout?.slice(0, 500)}`,
-      `stderr: ${result.stderr?.slice(0, 500)}`,
-    ].join('\n'),
-  ).toBe(0);
-
-  expect(fs.existsSync(path.join(tmpDir, '.gitnexus'))).toBe(true);
-
-  const generatedDir = path.join(tmpDir, '.claude', 'skills', 'generated');
-  if (!fs.existsSync(generatedDir)) {
-    // Native parser may have crashed in worker or Leiden produced 0 communities.
-    // The pipeline still succeeds (exit 0) but no skills are generated.
-    // Skip skill assertions gracefully — this is platform-dependent.
-    return false;
-  }
-
-  const skillDirs = fs
-    .readdirSync(generatedDir)
-    .filter((d) => fs.statSync(path.join(generatedDir, d)).isDirectory());
-  const skillFiles: string[] = [];
-  for (const dir of skillDirs) {
-    const skillPath = path.join(generatedDir, dir, 'SKILL.md');
-    if (fs.existsSync(skillPath)) {
-      skillFiles.push(skillPath);
-    }
-  }
-
-  expect(skillFiles.length).toBeGreaterThanOrEqual(minSkills);
-
-  for (const skillPath of skillFiles) {
-    const content = fs.readFileSync(skillPath, 'utf-8');
-    expect(content.startsWith('---')).toBe(true);
-    expect(content).toContain('name:');
-    expect(content).toContain('description:');
-    expect(content).toContain('## Key Files');
-    expect(content).toContain('## How to Explore');
-    expect(content.length).toBeGreaterThan(200);
-  }
-
-  return true;
-}
-
-/**
- * Assert CLAUDE.md and AGENTS.md contain generated skill references.
- * Automatically detects whether skills were generated by checking for
- * the generated/ directory.
- */
-function assertContextFiles(result: ReturnType<typeof runSkillsCli>, tmpDir: string) {
-  if (result.status === null) return;
-
-  const generatedDir = path.join(tmpDir, '.claude', 'skills', 'generated');
-  const skillsGenerated = fs.existsSync(generatedDir);
-
-  const claudePath = path.join(tmpDir, 'CLAUDE.md');
-  expect(fs.existsSync(claudePath)).toBe(true);
-  if (skillsGenerated) {
-    const claudeContent = fs.readFileSync(claudePath, 'utf-8');
-    expect(claudeContent).toContain('.claude/skills/generated/');
-  }
-
-  const agentsPath = path.join(tmpDir, 'AGENTS.md');
-  expect(fs.existsSync(agentsPath)).toBe(true);
-  if (skillsGenerated) {
-    const agentsContent = fs.readFileSync(agentsPath, 'utf-8');
-    expect(agentsContent).toContain('.claude/skills/generated/');
-  }
-}
+import {
+  assertContextFiles,
+  assertSkillFiles,
+  assertSkillsCliSucceeded,
+  createFixtureRepo,
+  runSkillsCli,
+} from '../helpers/skills-e2e.js';
 
 // ============================================================================
 // DESCRIBE 1: TypeScript
@@ -316,7 +169,7 @@ export function parseArgs(args: string[]) {
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -470,7 +323,7 @@ module.exports = { logError, logInfo, createEntry };
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -601,7 +454,7 @@ def check_length(text, max_len=255):
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -731,146 +584,12 @@ func (u *User) Validate() bool {
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
    * Verify analyze --skills generates valid SKILL.md files for a
    * Go repo with handler/service/repository clusters.
-   */
-  it('generates skill files', () => {
-    assertSkillFiles(result, tmpDir);
-  }, 50000);
-
-  /**
-   * Verify CLAUDE.md and AGENTS.md are created and reference generated skills.
-   */
-  it('context files updated', () => {
-    assertContextFiles(result, tmpDir);
-  }, 50000);
-});
-
-// ============================================================================
-// DESCRIBE 5: Java
-// ============================================================================
-
-describe('Java', () => {
-  let tmpDir: string;
-  let result: ReturnType<typeof runSkillsCli>;
-
-  beforeAll(() => {
-    tmpDir = createFixtureRepo('java', {
-      'src/service/UserService.java': `package service;
-
-import repository.UserRepository;
-import service.Validator;
-
-public class UserService {
-    private UserRepository repository = new UserRepository();
-    private Validator validator = new Validator();
-
-    public Object findUser(String id) {
-        validator.validate(id);
-        return repository.getById(id);
-    }
-
-    public Object createUser(String name) {
-        validator.validate(name);
-        return repository.save(name);
-    }
-}
-`,
-      'src/service/AuthService.java': `package service;
-
-public class AuthService {
-    private UserService userService = new UserService();
-
-    public Object authenticate(String username, String password) {
-        Object user = userService.findUser(username);
-        return hashPassword(password);
-    }
-
-    public String hashPassword(String password) {
-        return "hashed_" + password;
-    }
-}
-`,
-      'src/service/Validator.java': `package service;
-
-public class Validator {
-    public boolean validate(String input) {
-        if (input == null || input.isEmpty()) {
-            throw new IllegalArgumentException("Invalid input");
-        }
-        return true;
-    }
-
-    public String sanitize(String input) {
-        return input.replaceAll("[<>]", "");
-    }
-
-    public boolean checkLength(String input, int max) {
-        return input.length() <= max;
-    }
-}
-`,
-      'src/repository/UserRepository.java': `package repository;
-
-public class UserRepository extends BaseRepository {
-    public Object getById(String id) {
-        return new Object();
-    }
-
-    public Object save(String name) {
-        return new Object();
-    }
-
-    public boolean delete(String id) {
-        return true;
-    }
-}
-`,
-      'src/repository/BaseRepository.java': `package repository;
-
-public abstract class BaseRepository {
-    public Object[] findAll() {
-        return new Object[0];
-    }
-
-    public int count() {
-        return 0;
-    }
-}
-`,
-      'src/model/User.java': `package model;
-
-public class User {
-    private String name;
-
-    public User(String name) {
-        this.name = name;
-    }
-
-    public String getName() {
-        return name;
-    }
-
-    public void setName(String name) {
-        this.name = name;
-    }
-}
-`,
-    });
-    result = runSkillsCli(tmpDir);
-  }, 120000);
-
-  afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  /**
-   * Verify analyze --skills generates valid SKILL.md files for a
-   * Java repo with service/repository/model clusters.
    */
   it('generates skill files', () => {
     assertSkillFiles(result, tmpDir);
@@ -965,7 +684,7 @@ pub fn format_error(err: &str) -> String {
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -1309,7 +1028,7 @@ namespace Data
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -1502,7 +1221,7 @@ double distance(double x1, double y1, double x2, double y2) {
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -1695,7 +1414,7 @@ void log_init(void) {
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -1930,7 +1649,7 @@ function db_close() {
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -2119,7 +1838,7 @@ fun dbClose() {
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -2254,7 +1973,7 @@ def compile_model(config):
   }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -2371,10 +2090,13 @@ export function createEntry(level: string, msg: string) {
     });
     result1 = runSkillsCli(tmpDir);
     result2 = runSkillsCli(tmpDir);
-  }, 90000);
+    // 120s to match the other describe hooks in this file. This hook runs
+    // runSkillsCli TWICE, each capped at 45s, so a 90s budget has no headroom
+    // over two worst-case analyzes plus fixture setup and git init.
+  }, 120000);
 
   afterAll(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupTempDirSync(tmpDir);
   });
 
   /**
@@ -2383,37 +2105,23 @@ export function createEntry(level: string, msg: string) {
    * and CLAUDE.md still references generated skills.
    */
   it('second analyze --skills produces stable output', () => {
-    /* CI timeout tolerance */
-    if (result1.status === null || result2.status === null) return;
+    assertSkillsCliSucceeded(result1);
+    assertSkillsCliSucceeded(result2);
 
-    expect(
-      result1.status,
-      [
-        `first analyze --skills exited with code ${result1.status}`,
-        `stdout: ${result1.stdout?.slice(0, 500)}`,
-        `stderr: ${result1.stderr?.slice(0, 500)}`,
-      ].join('\n'),
-    ).toBe(0);
-    expect(
-      result2.status,
-      [
-        `second analyze --skills exited with code ${result2.status}`,
-        `stdout: ${result2.stdout?.slice(0, 500)}`,
-        `stderr: ${result2.stderr?.slice(0, 500)}`,
-      ].join('\n'),
-    ).toBe(0);
-
-    const generatedDir = path.join(tmpDir, '.claude', 'skills', 'generated');
-    expect(fs.existsSync(generatedDir)).toBe(true);
+    const skillsRoot = path.join(tmpDir, '.claude', 'skills');
+    expect(fs.existsSync(skillsRoot)).toBe(true);
 
     const skillDirs = fs
-      .readdirSync(generatedDir)
-      .filter((d) => fs.statSync(path.join(generatedDir, d)).isDirectory());
+      .readdirSync(skillsRoot)
+      .filter(
+        (d) =>
+          d.startsWith('gitnexus-area-') && fs.statSync(path.join(skillsRoot, d)).isDirectory(),
+      );
     expect(skillDirs.length).toBeGreaterThanOrEqual(1);
 
     /* All SKILL.md files should still have valid frontmatter */
     for (const dir of skillDirs) {
-      const skillPath = path.join(generatedDir, dir, 'SKILL.md');
+      const skillPath = path.join(skillsRoot, dir, 'SKILL.md');
       expect(fs.existsSync(skillPath)).toBe(true);
       const content = fs.readFileSync(skillPath, 'utf-8');
       expect(content.startsWith('---')).toBe(true);
@@ -2426,6 +2134,6 @@ export function createEntry(level: string, msg: string) {
     const claudePath = path.join(tmpDir, 'CLAUDE.md');
     expect(fs.existsSync(claudePath)).toBe(true);
     const claudeContent = fs.readFileSync(claudePath, 'utf-8');
-    expect(claudeContent).toContain('.claude/skills/generated/');
+    expect(claudeContent).toContain('.claude/skills/gitnexus-area-');
   }, 90000);
 });

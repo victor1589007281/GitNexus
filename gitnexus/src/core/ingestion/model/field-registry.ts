@@ -2,9 +2,9 @@
  * Field Registry
  *
  * Owner-scoped field/property index extracted from SymbolTable.
- * Stores Property / Variable / Const / Static symbols keyed by
- * `ownerNodeId\0fieldName` for O(1) lookup. Supports multiple defs
- * under the same (owner, name) — e.g. legacy Property plus a
+ * Stores Property / Variable / Const / Static symbols in a nested
+ * `Map<ownerNodeId, Map<fieldName, defs[]>>` for O(1) lookup. Supports
+ * multiple defs under the same (owner, name) — e.g. legacy Property plus a
  * scope-resolution Variable reconciliation entry.
  */
 
@@ -31,12 +31,6 @@ export interface FieldRegistry {
    * order. Returns `[]` on miss.
    */
   lookupAllByOwner(ownerNodeId: string, fieldName: string): readonly SymbolDefinition[];
-
-  /**
-   * Export a serializable snapshot of the owner-keyed index.
-   * Keys are `${ownerNodeId}\x00${fieldName}`; values are the definition array.
-   */
-  snapshotByOwner(): Array<[string, readonly SymbolDefinition[]]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -48,10 +42,6 @@ export interface MutableFieldRegistry extends FieldRegistry {
   register(ownerNodeId: string, fieldName: string, def: SymbolDefinition): void;
   /** Clear all entries. */
   clear(): void;
-  /** Serialize the index to a plain array. */
-  snapshot(): { fieldByOwner: [string, SymbolDefinition[]][] };
-  /** Restore the index from a {@link snapshot} result. */
-  restore(data: ReturnType<MutableFieldRegistry['snapshot']>): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -59,13 +49,13 @@ export interface MutableFieldRegistry extends FieldRegistry {
 // ---------------------------------------------------------------------------
 
 export const createFieldRegistry = (): MutableFieldRegistry => {
-  const fieldByOwner = new Map<string, SymbolDefinition[]>();
+  const fieldByOwner = new Map<string, Map<string, SymbolDefinition[]>>();
 
   const lookupAllByOwner = (
     ownerNodeId: string,
     fieldName: string,
   ): readonly SymbolDefinition[] => {
-    return fieldByOwner.get(`${ownerNodeId}\0${fieldName}`) ?? EMPTY;
+    return fieldByOwner.get(ownerNodeId)?.get(fieldName) ?? EMPTY;
   };
 
   const lookupFieldByOwner = (
@@ -76,17 +66,17 @@ export const createFieldRegistry = (): MutableFieldRegistry => {
     return pool.length === 0 ? undefined : pool[0];
   };
 
-  const snapshotByOwner = (): Array<[string, readonly SymbolDefinition[]]> => {
-    return Array.from(fieldByOwner.entries());
-  };
-
   const register = (ownerNodeId: string, fieldName: string, def: SymbolDefinition): void => {
-    const key = `${ownerNodeId}\0${fieldName}`;
-    const existing = fieldByOwner.get(key);
+    let byName = fieldByOwner.get(ownerNodeId);
+    if (!byName) {
+      byName = new Map();
+      fieldByOwner.set(ownerNodeId, byName);
+    }
+    const existing = byName.get(fieldName);
     if (existing) {
       existing.push(def);
     } else {
-      fieldByOwner.set(key, [def]);
+      byName.set(fieldName, [def]);
     }
   };
 
@@ -94,22 +84,5 @@ export const createFieldRegistry = (): MutableFieldRegistry => {
     fieldByOwner.clear();
   };
 
-  const snapshot = () => ({ fieldByOwner: [...fieldByOwner.entries()] });
-
-  const restore = (data: ReturnType<typeof snapshot>) => {
-    fieldByOwner.clear();
-    for (const [k, v] of data.fieldByOwner) {
-      fieldByOwner.set(k, v);
-    }
-  };
-
-  return {
-    lookupFieldByOwner,
-    lookupAllByOwner,
-    snapshotByOwner,
-    register,
-    clear,
-    snapshot,
-    restore,
-  };
+  return { lookupFieldByOwner, lookupAllByOwner, register, clear };
 };

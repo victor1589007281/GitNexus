@@ -48,13 +48,33 @@ const CPP_SCOPE_QUERY = `
     (template_argument_list) @declaration.template-arguments)
   body: (field_declaration_list)) @declaration.struct
 
+;; Declarations — struct (typedef struct { ... } Name)
+(type_definition
+  type: (struct_specifier
+    body: (field_declaration_list))
+  declarator: (type_identifier) @declaration.name) @declaration.struct
+
 ;; ─── Declarations — class / struct inside template_declaration ───────
+;; \`parameters:\` is the DECLARED parameter list (\`template <class T>\`), which
+;; lives on the template_declaration and not on the specifier — the opposite
+;; nesting from \`@declaration.template-arguments\` above, which is part of the
+;; specifier's own NAME. A partial specialization carries both, and that pairing
+;; is the only thing separating it from a full specialization written against
+;; the identical arguments.
+;;
+;; These four patterns are TWINS of the four standalone specifier patterns
+;; above: a templated struct matches both, minting two defs with one id, and
+;; only this half can see the parameter list. The duplicate-declaration backfill
+;; in scope-extractor.ts is what stops match order from deciding which twin
+;; keeps the parameters.
 (template_declaration
+  parameters: (template_parameter_list) @declaration.type-parameters
   (class_specifier
     name: (type_identifier) @declaration.name
     body: (field_declaration_list)) @declaration.class)
 
 (template_declaration
+  parameters: (template_parameter_list) @declaration.type-parameters
   (class_specifier
     name: (template_type
       (type_identifier) @declaration.name
@@ -62,11 +82,13 @@ const CPP_SCOPE_QUERY = `
     body: (field_declaration_list)) @declaration.class)
 
 (template_declaration
+  parameters: (template_parameter_list) @declaration.type-parameters
   (struct_specifier
     name: (type_identifier) @declaration.name
     body: (field_declaration_list)) @declaration.struct)
 
 (template_declaration
+  parameters: (template_parameter_list) @declaration.type-parameters
   (struct_specifier
     name: (template_type
       (type_identifier) @declaration.name
@@ -77,6 +99,12 @@ const CPP_SCOPE_QUERY = `
 (enum_specifier
   name: (type_identifier) @declaration.name) @declaration.enum
 
+;; ─── Declarations — enum (typedef enum { ... } Name) ─────────────────
+(type_definition
+  type: (enum_specifier
+    body: (enumerator_list))
+  declarator: (type_identifier) @declaration.name) @declaration.enum
+
 ;; ─── Declarations — enum constants ───────────────────────────────────
 (enumerator
   name: (identifier) @declaration.name) @declaration.const
@@ -85,6 +113,16 @@ const CPP_SCOPE_QUERY = `
 (function_definition
   declarator: (function_declarator
     declarator: (identifier) @declaration.name)) @declaration.function
+
+;; Lambda bindings (\`auto f = [](int x){ … };\`). The \`@declaration.function\`
+;; anchor sits on the INNER lambda_expression so its range aligns with
+;; \`(lambda_expression) @scope.function\` above; otherwise the def is owned by
+;; the enclosing scope and calls inside the lambda lose caller attribution.
+;; Mirrors the TypeScript arrow patterns (#2687).
+(declaration
+  declarator: (init_declarator
+    declarator: (identifier) @declaration.name
+    value: (lambda_expression) @declaration.function))
 
 ;; ─── Declarations — function definition with pointer return ─────────
 (function_definition
@@ -182,6 +220,29 @@ const CPP_SCOPE_QUERY = `
   declarator: (function_declarator
     declarator: (identifier) @declaration.name)) @declaration.function
 
+;; tree-sitter-cpp 0.23 represents a deleted free function as an
+;; init_declarator whose value is a delete_expression.
+(declaration
+  declarator: (init_declarator
+    declarator: (function_declarator
+      declarator: (identifier) @declaration.name)
+    value: (delete_expression))) @declaration.function
+
+;; Deleted free operator declaration.
+(declaration
+  declarator: (init_declarator
+    declarator: (function_declarator
+      declarator: (operator_name) @declaration.name)
+    value: (delete_expression))) @declaration.function
+
+;; Deleted free function with a pointer return type.
+(declaration
+  declarator: (init_declarator
+    declarator: (pointer_declarator
+      declarator: (function_declarator
+        declarator: (identifier) @declaration.name))
+    value: (delete_expression))) @declaration.function
+
 ;; Free operator prototype: std::ostream& operator<<(std::ostream&, T)
 (declaration
   declarator: (function_declarator
@@ -202,6 +263,10 @@ const CPP_SCOPE_QUERY = `
 ;; ─── Declarations — typedef ─────────────────────────────────────────
 (type_definition
   declarator: (type_identifier) @declaration.name) @declaration.typedef
+
+(namespace_alias_definition
+  name: (namespace_identifier) @import.name
+  . (_) @import.source) @import.namespace-alias @import.statement
 
 ;; ─── Declarations — type alias (using Name = Type) ──────────────────
 (alias_declaration
@@ -224,6 +289,12 @@ const CPP_SCOPE_QUERY = `
   declarator: (pointer_declarator
     declarator: (function_declarator
       declarator: (field_identifier) @declaration.name))) @declaration.method
+
+;; Constructor prototype in class body: User(int id);
+(field_declaration_list
+  (declaration
+    declarator: (function_declarator
+      declarator: (identifier) @declaration.name)) @declaration.method)
 
 ;; Method prototype with reference return: User& getRef();
 (field_declaration
@@ -253,6 +324,15 @@ const CPP_SCOPE_QUERY = `
 ;; ─── Declarations — variables (with initializer) ────────────────────
 (declaration
   declarator: (init_declarator
+    declarator: (identifier) @declaration.name)) @declaration.variable
+
+;; ─── Declarations — variables (without initializer) ─────────────────
+;; Covers non-leading declarators in mixed declaration lists.
+(declaration
+  declarator: (identifier) @declaration.name) @declaration.variable
+
+(declaration
+  declarator: (pointer_declarator
     declarator: (identifier) @declaration.name)) @declaration.variable
 
 ;; ─── Declarations — macro definitions ───────────────────────────────
@@ -307,10 +387,28 @@ const CPP_SCOPE_QUERY = `
   type: (template_type) @type-binding.type
   declarator: (identifier) @type-binding.name) @type-binding.annotation
 
+;; Covers: rp::C x; std::vector<User> users;
+;; A QUALIFIED type is a qualified_identifier wrapping the type_identifier or
+;; template_type, so the two rules above never matched it and rp::C x; bound
+;; nothing — the receiver of x.m() was untyped. Matched on the OUTER node, one
+;; pattern per declarator shape like the qualified field rules below (depth- and
+;; genericity-agnostic, no alternation). The spelling is kept as written and
+;; resolved by the qualifier-aware route (resolveQualifiedTypeSpellings).
+(declaration
+  type: (qualified_identifier) @type-binding.type
+  declarator: (identifier) @type-binding.name) @type-binding.annotation
+
 ;; ─── Type bindings — pointer variable declaration ───────────────────
 ;; Covers: User* ptr = new User()
 (declaration
   type: (type_identifier) @type-binding.type
+  declarator: (init_declarator
+    declarator: (pointer_declarator
+      declarator: (identifier) @type-binding.name))) @type-binding.annotation
+
+;; Covers: rp::C* ptr = nullptr; (the qualified twin of the rule above)
+(declaration
+  type: (qualified_identifier) @type-binding.type
   declarator: (init_declarator
     declarator: (pointer_declarator
       declarator: (identifier) @type-binding.name))) @type-binding.annotation
@@ -338,13 +436,18 @@ const CPP_SCOPE_QUERY = `
 ;; ─── Type bindings — auto + scoped brace-init (qualified) ───────────
 ;; Covers: auto client = ns::HttpClient{}
 ;; AST: compound_literal_expression > qualified_identifier > type_identifier
+;; The WHOLE qualified spelling is captured, not its tail: \`ns::HttpClient\` is
+;; resolved by the qualifier-aware route (\`resolveQualifiedTypeSpellings\`),
+;; while the tail \`HttpClient\` bound whichever same-named class was nearer — a
+;; global one through another include, or the enclosing namespace's own
+;; (\`auto x = a::Config{}\` inside a \`namespace b\` declaring Config). Matching
+;; the outer node is also depth-agnostic (\`a::b::T{}\`).
 (declaration
   type: (placeholder_type_specifier)
   declarator: (init_declarator
     declarator: (identifier) @type-binding.name
     value: (compound_literal_expression
-      type: (qualified_identifier
-        name: (type_identifier) @type-binding.type)))) @type-binding.constructor
+      type: (qualified_identifier) @type-binding.type))) @type-binding.constructor
 
 ;; ─── Type bindings — auto + new expression ──────────────────────────
 ;; Covers: auto user = new User(name)
@@ -412,20 +515,43 @@ const CPP_SCOPE_QUERY = `
 ;; Covers: User getUser() { ... }
 ;; AST: function_definition > type_identifier + function_declarator > identifier
 (function_definition
-  type: (type_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (function_declarator
     declarator: (identifier) @type-binding.name)) @type-binding.return
 
 ;; Return type — out-of-class method: User Class::getUser() { ... }
 (function_definition
-  type: (type_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (function_declarator
     declarator: (qualified_identifier
       name: (identifier) @type-binding.name))) @type-binding.return
 
 ;; Return type — pointer return: User* getUser() { ... }
 (function_definition
-  type: (type_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
+  declarator: (pointer_declarator
+    declarator: (function_declarator
+      declarator: (identifier) @type-binding.name))) @type-binding.return
+
+;; ─── Type bindings — free-function PROTOTYPE return type ─────────────
+;; Covers: D makeD();  D* makeDp();  namespace rp { C make(); }
+;; The usual layout is "header declares, .cpp defines", and a .cpp is never
+;; included — so the header prototype is the only return-type fact an includer
+;; can see. Only definitions carried one, which left \`auto x = makeD(); x.m()\`
+;; and \`makeD().m()\` untyped in every file that merely includes the header.
+;; Inside a function body the same syntax declares a BLOCK-scope function (the
+;; most vexing parse, \`D x();\`), whose binding would be hoisted to the module
+;; like any return type; captures.ts keeps only the matches at namespace scope
+;; (isCppNamespaceScopeDeclaration). A reference return (\`D& f();\`) has no
+;; rule here because such a function is not declared as a Function at all.
+(declaration
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
+  declarator: (function_declarator
+    declarator: (identifier) @type-binding.name)) @type-binding.return
+
+;; Prototype pointer return: D* makeDp();
+(declaration
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (pointer_declarator
     declarator: (function_declarator
       declarator: (identifier) @type-binding.name))) @type-binding.return
@@ -433,13 +559,13 @@ const CPP_SCOPE_QUERY = `
 ;; ─── Type bindings — inline method return type ──────────────────────
 ;; Covers: class Foo { User getUser() { ... } };
 (function_definition
-  type: (type_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (function_declarator
     declarator: (field_identifier) @type-binding.name)) @type-binding.return
 
 ;; Inline method pointer return type: class Foo { User* lookup(int) { ... } };
 (function_definition
-  type: (type_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (pointer_declarator
     declarator: (function_declarator
       declarator: (field_identifier) @type-binding.name))) @type-binding.return
@@ -448,13 +574,13 @@ const CPP_SCOPE_QUERY = `
 ;; Covers: class User { User* lookup(int); std::string getName(); };
 ;; AST: field_declaration > function_declarator > field_identifier
 (field_declaration
-  type: (type_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (function_declarator
     declarator: (field_identifier) @type-binding.name)) @type-binding.return
 
 ;; Method prototype pointer return type: User* lookup(int id);
 (field_declaration
-  type: (type_identifier) @type-binding.type
+  type: [(type_identifier) (qualified_identifier)] @type-binding.type
   declarator: (pointer_declarator
     declarator: (function_declarator
       declarator: (field_identifier) @type-binding.name))) @type-binding.return
@@ -474,6 +600,84 @@ const CPP_SCOPE_QUERY = `
 ;; Field reference type: Address& address;
 (field_declaration
   type: (type_identifier) @type-binding.type
+  declarator: (reference_declarator
+    (field_identifier) @type-binding.name)) @type-binding.field
+
+;; Generic field type: Repo<User> repo; (#2833)
+;; The three rules above all require type: (type_identifier), so a member whose
+;; type carries template arguments is a template_type and matched NONE of them —
+;; the field got no type binding at all, and every call through it lost its edge
+;; in BOTH spellings (repo.save() and this->repo.save()), while the same type in
+;; a LOCAL resolved fine because the local declaration rules gained their
+;; template_type variant long ago (see "Covers: List<User> users;" above).
+;; These three mirror the three above, one per declarator shape. Written as
+;; separate patterns rather than one alternation: a node-type alternation in a
+;; field position is the tree-sitter 0.21 hazard this repo has been bitten by
+;; before.
+(field_declaration
+  type: (template_type) @type-binding.type
+  declarator: (field_identifier) @type-binding.name) @type-binding.field
+
+;; Generic field, pointer: Repo<User>* repo;
+(field_declaration
+  type: (template_type) @type-binding.type
+  declarator: (pointer_declarator
+    declarator: (field_identifier) @type-binding.name)) @type-binding.field
+
+;; Generic field, reference: Repo<User>& repo;
+(field_declaration
+  type: (template_type) @type-binding.type
+  declarator: (reference_declarator
+    (field_identifier) @type-binding.name)) @type-binding.field
+
+;; ─── Field type, QUALIFIED: ns::Address addr; std::vector<Item> items; ─
+;; The six rules above require the type node to BE a type_identifier or a
+;; template_type, and a qualified member type is NEITHER: tree-sitter-cpp parses
+;; ns::Address as a qualified_identifier WRAPPING the type_identifier, and
+;; std::vector<Item> as one wrapping the template_type. So every qualified
+;; member — generic or not — matched none of the six and bound nothing, which
+;; covers the commonest member spellings in real C++ (std::string, std::mutex,
+;; std::vector<T>, ns::Config).
+;;
+;; ONE PATTERN PER DECLARATOR SHAPE, MATCHING THE OUTER qualified_identifier,
+;; and that is the whole design. A tree-sitter query cannot match a node at
+;; arbitrary nesting depth, and a::b::c::Repo<User> nests one
+;; qualified_identifier per qualifier — so enumerating the inner node instead
+;; costs 3 patterns per depth per genericity and STILL ends at whatever depth
+;; the last author enumerated (that boundary was real: depth 3 was uncaptured).
+;; Matching the outer node is depth-agnostic and genericity-agnostic, and it is
+;; a single node type in the field position, not an alternation — the
+;; tree-sitter 0.21 hazard this repo has been bitten by before.
+;;
+;; For a GENERIC member the QUALIFIER IS THEN DROPPED, by cppQualifiedTail in
+;; interpret.ts, not here. resolveClassBindingForName's template-argument match
+;; (the one that prefers a Repo<User> specialization over the primary Repo<T>)
+;; looks up the BASE name, and C++ indexes ns::Repo under Repo, so only the tail
+;; reaches it. A NON-GENERIC member keeps its qualifier and resolves through the
+;; qualifier-aware route (ScopeResolver.resolveQualifiedTypeSpellings): its tail
+;; bound the NEAREST same-named class, which inside a namespace declaring its
+;; own Config made a::Config cfg; type cfg as that one. A qualified spelling
+;; that names no workspace class (std::string with no namespace std in the
+;; repo) binds nothing and emits nothing.
+;;
+;; Like the six above, each requires the declarator to reach the field_identifier
+;; DIRECTLY, so a method whose return type is qualified (ns::Thing method();)
+;; still captures no field — a function_declarator sits in between and none of
+;; these match it. Same for a function-pointer member, a using/typedef alias, a
+;; friend declaration and an operator declaration.
+(field_declaration
+  type: (qualified_identifier) @type-binding.type
+  declarator: (field_identifier) @type-binding.name) @type-binding.field
+
+;; Qualified field, pointer: ns::Address* addr; std::unique_ptr<Repo>* repo;
+(field_declaration
+  type: (qualified_identifier) @type-binding.type
+  declarator: (pointer_declarator
+    declarator: (field_identifier) @type-binding.name)) @type-binding.field
+
+;; Qualified field, reference: ns::Address& addr; std::vector<Item>& items;
+(field_declaration
+  type: (qualified_identifier) @type-binding.type
   declarator: (reference_declarator
     (field_identifier) @type-binding.name)) @type-binding.field
 

@@ -54,6 +54,7 @@ const PHP_SCOPE_QUERY = `
 (interface_declaration) @scope.class
 (trait_declaration)     @scope.class
 (enum_declaration)      @scope.class
+(anonymous_class)       @scope.class
 
 (method_declaration)                        @scope.function
 (function_definition)                       @scope.function
@@ -74,6 +75,13 @@ const PHP_SCOPE_QUERY = `
 (enum_declaration
   name: (name) @declaration.name) @declaration.enum
 
+;; Enum case
+(enum_case
+  name: (name) @declaration.name) @declaration.const
+
+(const_declaration
+  (const_element (name) @declaration.name)) @declaration.const
+
 ;; ── Declarations — methods / functions / constructors ─────────────────────
 
 (method_declaration
@@ -81,6 +89,23 @@ const PHP_SCOPE_QUERY = `
 
 (function_definition
   name: (name) @declaration.name) @declaration.function
+
+;; Closure assigned to a variable: $handler = function () {...}; or fn() => ...;
+;; Anchor discipline (same contract as javascript/query.ts): @declaration.function
+;; sits on the INNER anonymous_function / arrow_function, NOT on the
+;; assignment_expression wrapper. That aligns anchor.range with the
+;; @scope.function range above, so pass2AttachDeclarations attaches the
+;; declaration to the CLOSURE's own scope rather than the enclosing function's.
+;; Without this the closure scope owns no callable def and
+;; pickCallerCallableDef falls through to the enclosing callable, making the
+;; closure a call TARGET but never a call SOURCE (#2699).
+(assignment_expression
+  left: (variable_name) @declaration.name
+  right: (anonymous_function) @declaration.function)
+
+(assignment_expression
+  left: (variable_name) @declaration.name
+  right: (arrow_function) @declaration.function)
 
 ;; ── Declarations — properties ─────────────────────────────────────────────
 
@@ -101,6 +126,20 @@ const PHP_SCOPE_QUERY = `
 (property_declaration
   (property_element
     name: (variable_name) @declaration.name)) @declaration.variable
+
+;; ── Declarations — closure bindings (#2693) ───────────────────────────────
+;; A dollar-name bound to a closure (fn(x) => x, or function(x){...}) IS a
+;; callable. PHP emitted the callable-flow seed and invoke for it already, but
+;; nothing DECLARED the name, so the flow pass had no SymbolDefinition to attach
+;; the seed to and the call stayed unresolved.
+;; Restricted to a closure value: declaring every PHP assignment would mint defs
+;; repo-wide for no resolution benefit.
+(assignment_expression
+  left: (variable_name (name) @declaration.name)
+  right: (arrow_function)) @declaration.variable
+(assignment_expression
+  left: (variable_name (name) @declaration.name)
+  right: (anonymous_function)) @declaration.variable
 
 ;; ── Imports — namespace_use_declaration ───────────────────────────────────
 ;;
@@ -168,6 +207,22 @@ const PHP_SCOPE_QUERY = `
   right: (function_call_expression
     function: (name) @type-binding.type)) @type-binding.alias
 
+;; ── Type bindings — $u = qualified factory() (free call return alias) ────
+;; qualified_name / relative_name callee. The whole callee path is kept, its
+;; leading separator included (the marker tells interpret.ts not to strip
+;; it): only the provider can read the path against the file's use table
+;; and namespace (#3498).
+
+(assignment_expression
+  left: (variable_name) @type-binding.name
+  right: (function_call_expression
+    function: (qualified_name) @type-binding.type @type-binding.qualified-callee)) @type-binding.alias
+
+(assignment_expression
+  left: (variable_name) @type-binding.name
+  right: (function_call_expression
+    function: (relative_name) @type-binding.type @type-binding.qualified-callee)) @type-binding.alias
+
 ;; ── Type bindings — $u = $svc->getUser() (method call return alias) ───────
 
 (assignment_expression
@@ -209,6 +264,19 @@ const PHP_SCOPE_QUERY = `
 
 (function_call_expression
   function: (name) @reference.name) @reference.call.free
+
+;; ── References — qualified free calls (qualified_name / relative_name) ───
+;; The written path is both the site's name and its qualified name, so only
+;; the provider's resolveQualifiedFreeCall, reading it by PHP's name rules,
+;; can resolve it (#3498). Fail closed: a path it refuses (a builtin, an
+;; uninstalled package, a name declared twice) matches no simple-name lookup,
+;; so its tail never binds a same-named function in another namespace.
+
+(function_call_expression
+  function: (qualified_name) @reference.name @reference.qualified-name) @reference.call.free
+
+(function_call_expression
+  function: (relative_name) @reference.name @reference.qualified-name) @reference.call.free
 
 ;; ── References — member calls: $obj->method() ────────────────────────────
 ;;

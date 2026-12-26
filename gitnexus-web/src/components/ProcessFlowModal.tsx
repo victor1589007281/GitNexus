@@ -6,7 +6,7 @@
 
 import { useEffect, useRef, useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Copy, Focus, ZoomIn, ZoomOut } from 'lucide-react';
+import { Copy, Focus, ZoomIn, ZoomOut } from '@/lib/lucide-icons';
 import mermaid from 'mermaid';
 import DOMPurify from 'dompurify';
 import { ProcessData, generateProcessMermaid } from '../lib/mermaid-generator';
@@ -19,12 +19,14 @@ interface ProcessFlowModalProps {
 }
 
 // Initialize mermaid with cyan/purple theme matching GitNexus
-// Initialize mermaid with cyan/purple theme matching GitNexus
 mermaid.initialize({
   startOnLoad: false,
   suppressErrorRendering: true, // Try to suppress if supported
   maxTextSize: 900000, // Increase from default 50000 to handle large combined diagrams
   theme: 'base',
+  // Preserve the diagram appearance across Mermaid 12's new defaults.
+  layout: 'dagre',
+  look: 'classic',
   themeVariables: {
     primaryColor: '#1e293b', // node bg
     primaryTextColor: '#f1f5f9',

@@ -61,20 +61,6 @@ export interface MethodDispatchIndex {
    * should treat this as equivalent to `mroFor` for non-mixin languages.
    */
   readonly extendsOnlyMroFor?: (ownerDefId: DefId) => readonly DefId[];
-
-  /**
-   * Pre-computed `[ownerDefId, ...mroFor(ownerDefId)]` chain for every
-   * owner. Eliminates the repeated `[ownerDefId, ...mroFor(ownerDefId)]`
-   * spread allocation in hot dispatch paths (receiver-bound-calls, etc.).
-   * Returns a frozen array; O(1) lookup, zero allocation.
-   */
-  mroWithSelf(ownerDefId: DefId): readonly DefId[];
-
-  /**
-   * Exposed so the parallel worker serializer can avoid recomputing
-   * `mroWithSelf` chains at deserialization time.
-   */
-  readonly mroWithSelfByOwnerDefId: ReadonlyMap<DefId, readonly DefId[]>;
 }
 
 export interface MethodDispatchInput {
@@ -184,25 +170,14 @@ function wrapIndex(
   implsByInterfaceDefId: Map<DefId, readonly DefId[]>,
   extendsOnlyMroByOwnerDefId: Map<DefId, readonly DefId[]> | undefined,
 ): MethodDispatchIndex {
-  // Pre-compute [owner, ...ancestors] chains so hot dispatch paths don't
-  // reallocate on every lookup.
-  const mroWithSelfByOwnerDefId = new Map<DefId, readonly DefId[]>();
-  for (const [ownerId, ancestors] of mroByOwnerDefId) {
-    mroWithSelfByOwnerDefId.set(ownerId, Object.freeze([ownerId, ...ancestors]));
-  }
-
   const base: MethodDispatchIndex = {
     mroByOwnerDefId,
     implsByInterfaceDefId,
-    mroWithSelfByOwnerDefId,
     mroFor(ownerDefId: DefId): readonly DefId[] {
       return mroByOwnerDefId.get(ownerDefId) ?? EMPTY;
     },
     implementorsOf(interfaceDefId: DefId): readonly DefId[] {
       return implsByInterfaceDefId.get(interfaceDefId) ?? EMPTY;
-    },
-    mroWithSelf(ownerDefId: DefId): readonly DefId[] {
-      return mroWithSelfByOwnerDefId.get(ownerDefId) ?? EMPTY;
     },
   };
   if (extendsOnlyMroByOwnerDefId !== undefined) {

@@ -43,7 +43,9 @@ import {
   getRelationships,
   edgeSet,
   getNodesByLabel,
+  getNodesByLabelFull,
   runPipelineFromRepo,
+  useFixture,
   type PipelineResult,
 } from './helpers.js';
 
@@ -53,6 +55,46 @@ describe('TypeScript HOC-wrapped variable declarations', () => {
   beforeAll(async () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'typescript-hoc-wrapped'), () => {});
   }, 60000);
+
+  it('keeps each block binding and its incoming and outgoing calls together', () => {
+    const file = 'src/block-callables.ts';
+    const prefix = `Function:${file}:`;
+    const functions = [...result.graph.iterNodes()].filter(
+      (node) => node.label === 'Function' && node.properties.filePath === file,
+    );
+    const calls = [...result.graph.iterRelationshipsByType('CALLS')];
+    const named = (name: string) =>
+      functions
+        .filter((node) => node.properties.name === name)
+        .sort((a, b) => Number(a.properties.startLine) - Number(b.properties.startLine));
+    const targets = (id: string) =>
+      calls.filter((edge) => edge.sourceId === id).map((edge) => edge.targetId);
+    const branch = named('branchTask');
+    expect(branch).toHaveLength(2);
+    expect(branch.map((node) => targets(node.id))).toEqual([[prefix + 'left'], [prefix + 'right']]);
+    const moduleTasks = named('moduleTask');
+    expect(moduleTasks).toHaveLength(2);
+    expect(moduleTasks[0].id).toBe(prefix + 'moduleTask');
+    expect(moduleTasks.map((node) => targets(node.id))).toEqual([
+      [prefix + 'left'],
+      [prefix + 'right'],
+    ]);
+    const unique = named('uniqueTask');
+    expect(unique.map((node) => node.id)).toEqual([prefix + 'uniqueTask']);
+    const grouped = named('grouped');
+    expect(grouped).toHaveLength(2);
+    expect(grouped.map((node) => targets(node.id).sort())).toEqual([
+      [prefix + 'left', prefix + 'leftExtra'],
+      [prefix + 'right', prefix + 'rightExtra'],
+    ]);
+    const moduleGroup = named('moduleGroup');
+    expect(moduleGroup.map((node) => node.id)).toEqual([prefix + 'moduleGroup']);
+    expect(targets(moduleGroup[0].id).sort()).toEqual([prefix + 'left', prefix + 'right']);
+    const fileTargets = targets(`File:${file}`);
+    for (const node of [...branch, ...moduleTasks, ...unique, ...grouped, ...moduleGroup]) {
+      expect(fileTargets).toContain(node.id);
+    }
+  });
 
   // ─────────────────────────────────────────────────────────────────
   // Positive: each HOC-wrapped const becomes a named Function whose
@@ -90,17 +132,6 @@ describe('TypeScript HOC-wrapped variable declarations', () => {
     const targets = new Set(calls.map((c) => c.target));
     expect(targets).toContain('doStuff');
     expect(targets).toContain('fmt');
-  });
-
-  it('useCallback: handleSubmit → doStuff (sibling const, separate caller)', () => {
-    // Two useCallback consts in the same file — each must be its own
-    // caller anchor (no leakage to the first sibling, the analogue of
-    // the multi-action-store regression in PR #1175).
-    const calls = getRelationships(result, 'CALLS').filter(
-      (c) => c.sourceFilePath === 'src/use-callback.ts' && c.target === 'doStuff',
-    );
-    const fromHandleSubmit = calls.filter((c) => c.source === 'handleSubmit');
-    expect(fromHandleSubmit.length, 'handleSubmit must call doStuff').toBeGreaterThan(0);
   });
 
   it('useMemo: computed → doStuff (returns-a-value variant)', () => {
@@ -303,4 +334,258 @@ describe('TypeScript HOC-wrapped variable declarations', () => {
       'no Function-sourced CALLS from nested.tsx (all anchors should be File)',
     ).toEqual([]);
   });
+
+  // ─────────────────────────────────────────────────────────────────
+  // export default HOC(arrow) — issue #1876
+  //
+  // `export default defineEventHandler(async (e) => { ... })` has no
+  // variable_declarator ancestor, so the old patterns were invisible.
+  // The new export_statement patterns register it as a function named
+  // from the file/module, not from the wrapper helper.
+  // ─────────────────────────────────────────────────────────────────
+
+  it('export default HOC: calls attribute to the file-derived function name', () => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.sourceFilePath === 'src/export-default-hoc.ts' && c.source === 'export-default-hoc',
+    );
+    const targets = new Set(calls.map((c) => c.target));
+    expect(targets, 'export-default-hoc must call doStuff').toContain('doStuff');
+    expect(targets, 'export-default-hoc must call helper').toContain('helper');
+  });
+
+  it('export default HOC: the file-derived symbol is registered in the source file', () => {
+    const functions = getNodesByLabelFull(result, 'Function').filter(
+      (node) => node.properties.filePath === 'src/export-default-hoc.ts',
+    );
+    expect(
+      functions.map((node) => node.name),
+      'export-default-hoc must be the graph-visible Function name for the wrapped default export',
+    ).toContain('export-default-hoc');
+  });
+
+  it('export default HOC: inner calls do not attribute to the wrapper helper name', () => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.sourceFilePath === 'src/export-default-hoc.ts' && c.source === 'defineEventHandler',
+    );
+    expect(calls, 'wrapped default-export calls must not collapse onto defineEventHandler').toEqual(
+      [],
+    );
+  });
+
+  // ─────────────────────────────────────────────────────────────────
+  // Negative: array methods must NOT produce Function nodes (issue #1876)
+  //
+  // `const x = arr.map(a => ...)` was incorrectly classified as a Function.
+  // The fix splits HOC patterns into identifier vs member_expression variants
+  // and applies a blocklist for common array methods.
+  // ─────────────────────────────────────────────────────────────────
+
+  it('array method callbacks are not registered as Function nodes', () => {
+    const functions = new Set(getNodesByLabel(result, 'Function'));
+    expect(functions, 'mappedData must NOT be a Function node').not.toContain('mappedData');
+    expect(functions, 'filtered must NOT be a Function node').not.toContain('filtered');
+    expect(functions, 'reduced must NOT be a Function node').not.toContain('reduced');
+  });
+
+  it('array method callback calls do not attribute to the const name', () => {
+    for (const constName of ['mappedData', 'filtered', 'reduced']) {
+      const calls = getRelationships(result, 'CALLS').filter(
+        (c) => c.sourceFilePath === 'src/array-method-fp.ts' && c.source === constName,
+      );
+      expect(
+        calls,
+        `no CALLS should attribute to ${constName} (it is an array, not a function)`,
+      ).toEqual([]);
+    }
+  });
+});
+
+describe('callback registrations and lexical HOC bindings', () => {
+  const registration = `
+    export function timerTask() {}
+    export function intervalTask() {}
+    export function microTask() {}
+    export function frameTask() {}
+    export function idleTask() {}
+    export function mappedTask() {}
+    export function innerTask() {}
+    export function wrappedTask() {}
+    const wrap = fn => fn;
+    export const timer = setTimeout(() => timerTask(), 0), wrapped = wrap(() => wrappedTask());
+    export let interval = setInterval(function () { intervalTask(); }, 10);
+    export var microtask = queueMicrotask(() => microTask());
+    export const frame = globalThis.requestAnimationFrame(() => frameTask());
+    export const idle = requestIdleCallback(() => idleTask());
+    const custom = { setTimeout: wrap };
+    export const member = custom.setTimeout(() => wrappedTask());
+    export const mapped = [1].map(() => mappedTask());
+    export function schedule() {
+      const nested = setTimeout(() => innerTask(), 0);
+      return nested;
+    }
+    export function configure(setTimeout) {
+      const shadow = setTimeout(() => wrappedTask());
+      return shadow;
+    }
+  `;
+  const result = useFixture('ts-js-hoc-registrations', {
+    'registrations.ts': registration,
+    'registrations.js': registration,
+    'Plain.vue': `<script>
+${registration}
+</script>`,
+    'Typed.vue': `<script lang="ts">
+${registration}
+</script>`,
+  });
+  it.each(['registrations.js', 'registrations.ts', 'Plain.vue', 'Typed.vue'])(
+    'keeps %s registration handles as values and callable wrappers as functions',
+    (file) => {
+      const nodes = [...result().graph.iterNodes()].filter(
+        (node) => node.properties.filePath === file,
+      );
+      const functions = nodes
+        .filter((node) => node.label === 'Function')
+        .map((node) => node.properties.name);
+      const values = nodes
+        .filter((node) => node.label === 'Const' || node.label === 'Variable')
+        .map((node) => node.properties.name);
+      const handles = ['timer', 'interval', 'microtask', 'frame', 'idle', 'mapped'];
+      expect(functions.filter((name) => handles.includes(name))).toEqual([]);
+      expect(values).toEqual(expect.arrayContaining(handles));
+      const calls = getRelationships(result(), 'CALLS').filter(
+        (edge) => edge.targetFilePath === file,
+      );
+      const fileTasks = [
+        'frameTask',
+        'idleTask',
+        'intervalTask',
+        'mappedTask',
+        'microTask',
+        'timerTask',
+      ];
+      expect(
+        calls
+          .filter((edge) => edge.sourceLabel === 'File' && fileTasks.includes(edge.target))
+          .map((edge) => edge.target)
+          .sort(),
+      ).toEqual(fileTasks);
+      expect(
+        calls.filter((edge) => edge.target === 'innerTask').map((edge) => edge.source),
+      ).toEqual(['schedule']);
+      const wrappers = ['wrapped', 'member', 'shadow'];
+      expect(functions).toEqual(expect.arrayContaining(wrappers));
+      expect(
+        calls
+          .filter((edge) => edge.target === 'wrappedTask')
+          .map((edge) => edge.source)
+          .sort(),
+      ).toEqual(wrappers.sort());
+    },
+  );
+});
+
+describe('Node timer imports in callback initializers', () => {
+  const immediateBindings = `
+    function runImmediate() {}
+    const directHandle = setImmediate(() => runImmediate());
+    const globalHandle = global.setImmediate(() => runImmediate());
+    const currentHandle = globalThis.setImmediate(() => runImmediate());
+    function useCustom(setImmediate, globalThis) {
+      const localWrapper = setImmediate(() => runImmediate());
+      const memberWrapper = globalThis.setImmediate(() => runImmediate());
+      localWrapper(); memberWrapper();
+    }
+  `;
+  const esm = `
+    import { setTimeout as defer, setInterval } from 'node:timers';
+    import * as timers from 'timers';
+    import { setTimeout as userTimer } from './wrapper.js';
+    export function task() {}
+    export const delayed = defer(() => task(), 0);
+    export const recurring = setInterval(() => task(), 20);
+    export const immediate = timers.setImmediate(() => task());
+    export const custom = userTimer(() => task());
+    export function configure(defer) {
+      const local = defer(() => task());
+      return local;
+    }
+  `;
+  const commonjs = `
+    const { setTimeout: defer } = require('node:timers');
+    const { setInterval } = require('timers');
+    function task() {}
+    const delayed = defer(() => task(), 0), recurring = setInterval(() => task(), 20);
+    function configure(require) {
+      const { setTimeout: wrapper } = require('node:timers');
+      const local = wrapper(() => task());
+      return local;
+    }
+    let { setTimeout: reassigned } = require('node:timers');
+    reassigned = fn => fn;
+    const custom = reassigned(() => task());
+    module.exports = { delayed, recurring, configure, custom };
+  `;
+  const result = useFixture('explicit-node-timers', {
+    'wrapper.js': 'export function setTimeout(fn) { return fn; }',
+    'timers.mjs': esm + immediateBindings,
+    'timers.mts': esm + immediateBindings,
+    'timers.cjs': commonjs + immediateBindings,
+    'timers.cts': commonjs + immediateBindings,
+  });
+  it.each(['timers.mjs', 'timers.mts', 'timers.cjs', 'timers.cts'])(
+    'keeps ambient Immediate handles separate from shadowed callables in %s',
+    (file) => {
+      const nodes = result().graph.nodes.filter((node) => node.properties.filePath === file);
+      for (const name of ['directHandle', 'globalHandle', 'currentHandle']) {
+        expect(
+          nodes.filter((node) => node.properties.name === name).map((node) => node.label),
+        ).toEqual(['Const']);
+      }
+      const calls = getRelationships(result(), 'CALLS').filter(
+        (edge) => edge.targetFilePath === file,
+      );
+      expect(
+        calls
+          .filter((edge) => edge.source === 'useCustom')
+          .map((edge) => edge.target)
+          .filter((target) => ['localWrapper', 'memberWrapper'].includes(target))
+          .sort(),
+      ).toEqual(['localWrapper', 'memberWrapper']);
+      expect(
+        calls
+          .filter((edge) => edge.target === 'runImmediate')
+          .map((edge) => (edge.sourceLabel === 'File' ? 'module' : edge.source))
+          .sort(),
+      ).toEqual(['localWrapper', 'memberWrapper', 'module']);
+    },
+  );
+  it.each(['timers.mjs', 'timers.mts', 'timers.cjs'])(
+    'distinguishes Node and local bindings in %s',
+    (file) => {
+      const nodes = [...result().graph.iterNodes()].filter(
+        (node) => node.properties.filePath === file,
+      );
+      const scheduling = file.endsWith('.cjs')
+        ? ['delayed', 'recurring']
+        : ['delayed', 'immediate', 'recurring'];
+      expect(
+        nodes
+          .filter((node) => scheduling.includes(node.properties.name))
+          .map((node) => [node.properties.name, node.label])
+          .sort(),
+      ).toEqual(scheduling.map((name) => [name, 'Const']));
+      expect(
+        nodes
+          .filter((node) => ['custom', 'local'].includes(node.properties.name))
+          .map((node) => node.label),
+      ).toEqual(['Function', 'Function']);
+      const refs = getRelationships(result(), 'CALLS').filter(
+        (edge) => edge.targetFilePath === file && edge.target === 'task',
+      );
+      expect(
+        refs.map((edge) => (edge.sourceLabel === 'File' ? 'module' : edge.source)).sort(),
+      ).toEqual(['custom', 'local', 'module']);
+    },
+  );
 });

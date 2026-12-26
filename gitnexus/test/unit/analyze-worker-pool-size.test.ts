@@ -2,16 +2,45 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const runFullAnalysisMock = vi.fn();
 
+vi.mock('node:v8', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:v8')>();
+  const mocked = {
+    ...actual,
+    getHeapStatistics: () => ({ ...actual.getHeapStatistics(), heap_size_limit: 1024 ** 3 }),
+  };
+  return { ...mocked, default: mocked };
+});
+
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  const mocked = { ...actual, availableParallelism: () => 4 };
+  return { ...mocked, default: mocked };
+});
+
+// This suite checks option forwarding, not the host's capacity to run 12
+// workers. Resource admission has its own constrained-host tests.
+vi.mock('../../src/core/ingestion/utils/effective-ram.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/ingestion/utils/effective-ram.js')>()),
+  effectiveRamBytes: () => 32 * 1024 ** 3,
+}));
+
 vi.mock('../../src/core/run-analyze.js', () => ({
   runFullAnalysis: runFullAnalysisMock,
 }));
 
 vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   closeLbug: vi.fn(async () => undefined),
+  closeLbugBeforeExit: vi.fn(async () => undefined),
+  isLbugReady: vi.fn(() => false),
 }));
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
-  getStoragePaths: vi.fn(() => ({ storagePath: '.gitnexus', lbugPath: '.gitnexus/lbug' })),
+  loadMeta: vi.fn(async () => null),
+  getStoragePaths: vi.fn(() => ({
+    storagePath: '.gitnexus',
+    lbugPath: '.gitnexus/lbug',
+    metaPath: '.gitnexus/gitnexus.json',
+  })),
   getGlobalRegistryPath: vi.fn(() => 'registry.json'),
   RegistryNameCollisionError: class RegistryNameCollisionError extends Error {},
   AnalysisNotFinalizedError: class AnalysisNotFinalizedError extends Error {},
@@ -62,9 +91,7 @@ describe('analyzeCommand --workers validation', () => {
       expect(
         cap
           .records()
-          .some((r) =>
-            String(r.msg ?? '').startsWith('  --workers must be a non-negative integer'),
-          ),
+          .some((r) => String(r.msg ?? '').startsWith('  --workers must be a positive integer')),
       ).toBe(true);
       expect(runFullAnalysisMock).not.toHaveBeenCalled();
       cap.restore();
@@ -89,7 +116,46 @@ describe('analyzeCommand --workers validation', () => {
     );
   });
 
-  it('threads --workers 0 as workerPoolSize: 0 (sequential-fallback signal)', async () => {
+  it('threads --spring-actuator through to the core pipeline', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    runFullAnalysisMock.mockResolvedValue({
+      repoName: 'repo',
+      repoPath: '/repo',
+      stats: {},
+      alreadyUpToDate: true,
+    });
+
+    await analyzeCommand(undefined, { springActuator: 'snapshots/actuator' });
+
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ springActuatorPath: 'snapshots/actuator' }),
+      expect.any(Object),
+    );
+  });
+
+  it('threads --asyncapi-spec through to the core pipeline', async () => {
+    // Without this the whole flag is inert-but-green: the option parses, the
+    // phase reads a property nobody sets, and every test still passes because
+    // the phase tests hand-build their own context.
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    runFullAnalysisMock.mockResolvedValue({
+      repoName: 'repo',
+      repoPath: '/repo',
+      stats: {},
+      alreadyUpToDate: true,
+    });
+
+    await analyzeCommand(undefined, { asyncapiSpec: 'docs/asyncapi' });
+
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ asyncApiSpecPath: 'docs/asyncapi' }),
+      expect.any(Object),
+    );
+  });
+
+  it('rejects --workers 0 with a CLI error (sequential parsing was removed)', async () => {
     const { analyzeCommand } = await import('../../src/cli/analyze.js');
     runFullAnalysisMock.mockResolvedValue({
       repoName: 'repo',
@@ -100,12 +166,11 @@ describe('analyzeCommand --workers validation', () => {
 
     await analyzeCommand(undefined, { workers: '0' });
 
-    expect(runFullAnalysisMock).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.objectContaining({ workerPoolSize: 0 }),
-      expect.any(Object),
-    );
-    expect(process.exitCode).toBeUndefined();
+    // 0 is no longer a "disable the pool" signal — it must error out before the
+    // pipeline runs, not thread workerPoolSize: 0.
+    expect(runFullAnalysisMock).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined; // reset the global so sibling tests aren't affected
   });
 
   it('does not mutate GITNEXUS_WORKER_POOL_SIZE in process.env', async () => {

@@ -388,45 +388,4 @@ export class BindingAccumulator {
     }
     return total;
   }
-
-  // ── Checkpoint serialization ────────────────────────────────────────────
-
-  /** Return a JSON-safe snapshot of the accumulator's internal state. */
-  toJSON(): {
-    allByFile: [string, BindingEntry[]][];
-    fileScopeByFile: [string, [string, string][]][];
-    totalBindings: number;
-    finalized: boolean;
-  } {
-    const fileScopeByFile: [string, [string, string][]][] = [];
-    for (const [fp, map] of this._fileScopeByFile) {
-      fileScopeByFile.push([fp, [...map.entries()]]);
-    }
-    return {
-      allByFile: [...this._allByFile.entries()],
-      fileScopeByFile,
-      totalBindings: this._totalBindings,
-      finalized: this._finalized,
-    };
-  }
-
-  /** Reconstruct an accumulator from a {@link toJSON} snapshot. */
-  static fromJSON(data: ReturnType<BindingAccumulator['toJSON']>): BindingAccumulator {
-    const acc = new BindingAccumulator();
-    // Populate the private maps directly via any-cast; this avoids side
-    // effects from appendFile (dev-mode drift checks, finalization guards).
-    const self = acc as unknown as {
-      _allByFile: Map<string, BindingEntry[]>;
-      _fileScopeByFile: Map<string, Map<string, string>>;
-      _totalBindings: number;
-      _finalized: boolean;
-    };
-    self._allByFile = new Map(data.allByFile);
-    self._fileScopeByFile = new Map(
-      data.fileScopeByFile.map(([fp, entries]) => [fp, new Map(entries)]),
-    );
-    self._totalBindings = data.totalBindings;
-    self._finalized = data.finalized;
-    return acc;
-  }
 }

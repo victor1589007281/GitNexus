@@ -23,6 +23,7 @@ import {
   type ScopeId,
   type SymbolDefinition,
 } from 'gitnexus-shared';
+import { createEagerImportVisibility, createGroupedImportVisibility } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 import {
   emitReferencesToGraph,
@@ -97,8 +98,14 @@ function makeIndexes(scopes: Scope[], allDefs: SymbolDefinition[]): ScopeResolut
       computeMro: () => [],
       implementsOf: () => [],
     }),
-    imports: new Map(),
+    imports: createEagerImportVisibility(new Map()),
     bindings: new Map(),
+    bindingAugmentations: new Map(),
+    workspaceFqnBindings: new Map(),
+    workspaceTypeBindings: new Map(),
+    namespaceFqnBindings: new Map(),
+    namespaceTypeBindings: new Map(),
+    accessibleNamespacesByScope: new Map(),
     referenceSites: [],
     sccs: [],
     stats: {
@@ -108,6 +115,7 @@ function makeIndexes(scopes: Scope[], allDefs: SymbolDefinition[]): ScopeResolut
       unresolvedEdges: 0,
       sccCount: 0,
       largestSccSize: 0,
+      ambiguousWildcardExports: [],
     },
   };
 }
@@ -132,7 +140,7 @@ function buildRefIndex(sourceScope: ScopeId, refs: readonly Reference[]): Refere
 // ─── Kind mapping + basic emission ────────────────────────────────────────
 
 describe('emitReferencesToGraph: kind mapping', () => {
-  it('maps call → CALLS and carries confidence + evidence onto the edge', async () => {
+  it('maps call → CALLS and carries confidence + evidence onto the edge', () => {
     const callerFn = def('def:saveUser', 'Function', 'saveUser');
     const targetFn = def('def:User.save', 'Method', 'User.save');
     const mod = scope('scope:m', null, 'Module', [callerFn, targetFn]);
@@ -151,7 +159,7 @@ describe('emitReferencesToGraph: kind mapping', () => {
     };
 
     const graph = createKnowledgeGraph();
-    const stats = await emitReferencesToGraph({
+    const stats = emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:m', [ref]),
@@ -172,7 +180,7 @@ describe('emitReferencesToGraph: kind mapping', () => {
     expect(edge.reason).toContain('0.750');
   });
 
-  it('maps read / write → ACCESSES and stamps step=1 / step=2 for discrimination', async () => {
+  it('retains read / write at the same position and stamps step=1 / step=2', () => {
     const fn = def('def:render', 'Function');
     const field = def('def:User.name', 'Property');
     const mod = scope('scope:m', null, 'Module', [fn, field]);
@@ -189,14 +197,14 @@ describe('emitReferencesToGraph: kind mapping', () => {
     const writeRef: Reference = {
       fromScope: 'scope:m',
       toDef: 'def:User.name',
-      atRange: range(6, 0, 6, 4),
+      atRange: readRef.atRange,
       kind: 'write',
       confidence: 0.55,
       evidence: [{ kind: 'local', weight: 0.55 }],
     };
 
     const graph = createKnowledgeGraph();
-    await emitReferencesToGraph({
+    emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:m', [readRef, writeRef]),
@@ -211,7 +219,7 @@ describe('emitReferencesToGraph: kind mapping', () => {
     expect(writeEdge).toBeDefined();
   });
 
-  it('maps inherits → INHERITS and type-reference/import-use → USES', async () => {
+  it('maps inherits → INHERITS and type-reference/import-use → USES', () => {
     const hostFn = def('def:host', 'Function');
     const base = def('def:Base', 'Class');
     const mixin = def('def:Mixin', 'Class');
@@ -247,7 +255,7 @@ describe('emitReferencesToGraph: kind mapping', () => {
     ];
 
     const graph = createKnowledgeGraph();
-    await emitReferencesToGraph({
+    emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:m', refs),
@@ -261,7 +269,7 @@ describe('emitReferencesToGraph: kind mapping', () => {
 // ─── Enclosing-def resolution ─────────────────────────────────────────────
 
 describe('enclosing-def resolution', () => {
-  it('uses the innermost Function/Method ancestor as the caller', async () => {
+  it('uses the innermost Function/Method ancestor as the caller', () => {
     const method = def('def:User.save', 'Method');
     const classScope = scope('scope:c', 'scope:m', 'Class', [], range(5, 0, 40, 0));
     const methodScope = scope('scope:f', 'scope:c', 'Function', [method], range(10, 0, 30, 0));
@@ -280,7 +288,7 @@ describe('enclosing-def resolution', () => {
     };
 
     const graph = createKnowledgeGraph();
-    await emitReferencesToGraph({
+    emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:f', [ref]),
@@ -289,7 +297,7 @@ describe('enclosing-def resolution', () => {
     expect(graph.relationships[0]!.sourceId).toBe('def:User.save');
   });
 
-  it('walks up to the parent Class if the immediate scope has no Function def', async () => {
+  it('walks up to the parent Class if the immediate scope has no Function def', () => {
     const classDef = def('def:User', 'Class');
     const targetFn = def('def:Logger.log', 'Method');
     const mod = scope('scope:m', null, 'Module', [], range(1, 0, 100, 0));
@@ -308,7 +316,7 @@ describe('enclosing-def resolution', () => {
     };
 
     const graph = createKnowledgeGraph();
-    await emitReferencesToGraph({
+    emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:c', [ref]),
@@ -318,7 +326,7 @@ describe('enclosing-def resolution', () => {
     expect(graph.relationships[0]!.sourceId).toBe('def:User');
   });
 
-  it('increments skippedNoCaller when no ancestor has any owned defs', async () => {
+  it('increments skippedNoCaller when no ancestor has any owned defs', () => {
     // Module scope is empty; the lone child scope references something
     // but neither it nor its ancestors own anything.
     const target = def('def:someClass', 'Class');
@@ -336,7 +344,7 @@ describe('enclosing-def resolution', () => {
     };
 
     const graph = createKnowledgeGraph();
-    const stats = await emitReferencesToGraph({
+    const stats = emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:c', [ref]),
@@ -351,7 +359,7 @@ describe('enclosing-def resolution', () => {
 // ─── Missing target ──────────────────────────────────────────────────────
 
 describe('missing target', () => {
-  it('skips references whose toDef is not in the DefIndex', async () => {
+  it('skips references whose toDef is not in the DefIndex', () => {
     const callerFn = def('def:caller', 'Function');
     const mod = scope('scope:m', null, 'Module', [callerFn]);
     const indexes = makeIndexes([mod], [callerFn]); // target def missing
@@ -365,7 +373,7 @@ describe('missing target', () => {
       evidence: [],
     };
     const graph = createKnowledgeGraph();
-    const stats = await emitReferencesToGraph({
+    const stats = emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:m', [ref]),
@@ -379,7 +387,53 @@ describe('missing target', () => {
 // ─── Scope-graph emission (INGESTION_EMIT_SCOPES) ─────────────────────────
 
 describe('scope-graph emission', () => {
-  it('stays off by default — no scope nodes emitted', async () => {
+  it('does not infer module links for external, unresolved or side-effect imports', () => {
+    const mod = scope('scope:m', null, 'Module', [], range(), 'main.java');
+    const target = scope('scope:target', null, 'Module', [], range(), 'Target.java');
+    const wildcard = {
+      kind: 'wildcard-expanded' as const,
+      localName: '',
+      targetExportedName: '',
+      targetFile: null,
+    };
+    const indexes: ScopeResolutionIndexes = {
+      ...makeIndexes([mod, target], []),
+      imports: createGroupedImportVisibility(
+        new Map([
+          [
+            mod.id,
+            [
+              { via: wildcard, targetFiles: ['Target.java', 'external.java'] },
+              { ...wildcard, targetFile: 'Target.java', linkStatus: 'unresolved' },
+              { ...wildcard, kind: 'side-effect', targetFile: 'Target.java' },
+              {
+                ...wildcard,
+                kind: 'named',
+                localName: 'Missing',
+                targetFile: 'Target.java',
+                linkStatus: 'unresolved',
+              },
+            ],
+          ],
+        ]),
+      ),
+    };
+    const graph = createKnowledgeGraph();
+    const stats = emitScopeGraph({ graph, scopes: indexes });
+    expect(stats.scopeEdgesEmitted).toBe(1);
+    expect([...graph.iterRelationshipsByType('IMPORTS')]).toEqual([
+      {
+        id: 'rel:imports:scope:m->scope:target:',
+        sourceId: mod.id,
+        targetId: target.id,
+        type: 'IMPORTS',
+        confidence: 1,
+        reason: 'import wildcard-expanded ',
+      },
+    ]);
+  });
+
+  it('stays off by default — no scope nodes emitted', () => {
     const callerFn = def('def:caller', 'Function');
     const targetFn = def('def:target', 'Method');
     const mod = scope('scope:m', null, 'Module', [callerFn, targetFn]);
@@ -394,7 +448,7 @@ describe('scope-graph emission', () => {
       evidence: [],
     };
     const graph = createKnowledgeGraph();
-    const stats = await emitReferencesToGraph({
+    const stats = emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:m', [ref]),
@@ -405,7 +459,7 @@ describe('scope-graph emission', () => {
     expect(graph.nodes.filter((n) => n.id.startsWith('scope:')).length).toBe(0);
   });
 
-  it('emits Scope nodes + CONTAINS + DEFINES when INGESTION_EMIT_SCOPES=1', async () => {
+  it('emits Scope nodes + CONTAINS + DEFINES when INGESTION_EMIT_SCOPES=1', () => {
     process.env['INGESTION_EMIT_SCOPES'] = '1';
     const fn = def('def:fn', 'Function');
     const childScope = scope('scope:f', 'scope:m', 'Function', [fn], range(5, 0, 10, 0));
@@ -413,7 +467,7 @@ describe('scope-graph emission', () => {
     const indexes = makeIndexes([mod, childScope], [fn]);
 
     const graph = createKnowledgeGraph();
-    const stats = await emitReferencesToGraph({
+    const stats = emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: buildRefIndex('scope:f', []),
@@ -431,7 +485,7 @@ describe('scope-graph emission', () => {
     expect(definesEdge!.targetId).toBe('def:fn');
   });
 
-  it("treats 'true', 'yes' (case-insensitive) as enabled; anything else as disabled", async () => {
+  it("treats 'true', 'yes' (case-insensitive) as enabled; anything else as disabled", () => {
     const fn = def('def:fn', 'Function');
     const mod = scope('scope:m', null, 'Module', [fn]);
     const indexes = makeIndexes([mod], [fn]);
@@ -439,7 +493,7 @@ describe('scope-graph emission', () => {
     for (const value of ['true', 'TRUE', 'yes', '1']) {
       process.env['INGESTION_EMIT_SCOPES'] = value;
       const g = createKnowledgeGraph();
-      const stats = await emitReferencesToGraph({
+      const stats = emitReferencesToGraph({
         graph: g,
         scopes: indexes,
         referenceIndex: buildRefIndex('scope:m', []),
@@ -449,7 +503,7 @@ describe('scope-graph emission', () => {
     for (const value of ['false', '0', '', 'off', 'tru']) {
       process.env['INGESTION_EMIT_SCOPES'] = value;
       const g = createKnowledgeGraph();
-      const stats = await emitReferencesToGraph({
+      const stats = emitReferencesToGraph({
         graph: g,
         scopes: indexes,
         referenceIndex: buildRefIndex('scope:m', []),
@@ -473,11 +527,11 @@ describe('scope-graph emission', () => {
 // ─── Empty input ──────────────────────────────────────────────────────────
 
 describe('empty input', () => {
-  it('returns zeroed stats and mutates nothing when ReferenceIndex is empty', async () => {
+  it('returns zeroed stats and mutates nothing when ReferenceIndex is empty', () => {
     const mod = scope('scope:m', null, 'Module', []);
     const indexes = makeIndexes([mod], []);
     const graph = createKnowledgeGraph();
-    const stats = await emitReferencesToGraph({
+    const stats = emitReferencesToGraph({
       graph,
       scopes: indexes,
       referenceIndex: { bySourceScope: new Map(), byTargetDef: new Map() },

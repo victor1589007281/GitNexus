@@ -27,55 +27,69 @@
 import type { ParsedFile } from 'gitnexus-shared';
 import { extract as extractScope } from './scope-extractor.js';
 import type { LanguageProvider } from './language-provider.js';
+import type { NotebookLineSegment } from './ipynb-extractor.js';
 
 import { logger } from '../logger.js';
 /** Callback used to report scope-extraction warnings to the host (worker or direct). */
 export type ScopeBridgeWarn = (message: string) => void;
+export type ScopeCaptureSourceKind = 'full-file' | 'pre-extracted-script';
 
 /**
  * Produce a `ParsedFile` for the given file, or `undefined` when the
  * provider hasn't migrated / the extractor throws. Never propagates
  * exceptions.
  */
-const DEFAULT_MAX_SCOPE_FILE_SIZE_KB = 256;
-
-function getMaxScopeFileSizeBytes(): number {
-  const env = process.env.GITNEXUS_MAX_SCOPE_FILE_SIZE_KB;
-  const kb = env !== undefined ? parseInt(env, 10) : DEFAULT_MAX_SCOPE_FILE_SIZE_KB;
-  return Number.isNaN(kb) ? DEFAULT_MAX_SCOPE_FILE_SIZE_KB * 1024 : kb * 1024;
-}
-
 export function extractParsedFile(
   provider: LanguageProvider,
   sourceText: string,
   filePath: string,
   onWarn?: ScopeBridgeWarn,
   cachedTree?: unknown,
+  source:
+    | ScopeCaptureSourceKind
+    | { sourceKind?: ScopeCaptureSourceKind; parseContext?: string } = 'full-file',
+  notebookSegments?: readonly NotebookLineSegment[],
+  lineOffset?: number,
+  scriptLanguage?: string,
+  sourceLineMap?: readonly number[],
 ): ParsedFile | undefined {
   if (provider.emitScopeCaptures === undefined) return undefined;
   if (sourceText.trim().length === 0) return undefined;
-
-  const maxBytes = getMaxScopeFileSizeBytes();
-  if (sourceText.length > maxBytes) {
-    const message = `scope extraction skipped for ${filePath} (${(sourceText.length / 1024).toFixed(0)}KB > ${(maxBytes / 1024).toFixed(0)}KB threshold). Set GITNEXUS_MAX_SCOPE_FILE_SIZE_KB to override.`;
-    if (onWarn !== undefined) onWarn(message);
-    logger.warn(message);
-    return undefined;
-  }
   try {
-    const captures = provider.emitScopeCaptures(sourceText, filePath, cachedTree);
-    // Empty captures means the file is unparseable (e.g. tree-sitter ERROR root)
-    // or has no extractable content. Skip it rather than creating a useless
-    // synthetic ParsedFile that wastes time in scopeResolution.
-    if (captures.length === 0) {
-      return undefined;
-    }
+    // A provider that rewrites source before parsing must see the same text
+    // here that the parse worker fed tree-sitter, or the two halves of the
+    // pipeline analyze different programs. Only the cache-miss path re-parses;
+    // with a cached tree the emitter ignores the text. The transform is
+    // length-preserving, so every offset still indexes the original.
+    const parseText =
+      cachedTree === undefined
+        ? (provider.preprocessSource?.(sourceText, filePath) ?? sourceText)
+        : sourceText;
+    const captures = provider.emitScopeCaptures(parseText, filePath, cachedTree, {
+      ...(typeof source === 'string'
+        ? { sourceKind: source }
+        : { ...source, sourceKind: source.sourceKind ?? 'full-file' }),
+      ...(scriptLanguage !== undefined ? { scriptLanguage } : {}),
+      ...(notebookSegments ? { notebookSegments } : {}),
+      ...(lineOffset !== undefined ? { lineOffset } : {}),
+      ...(sourceLineMap !== undefined ? { sourceLineMap } : {}),
+    });
     return extractScope(captures, filePath, provider);
   } catch (err) {
     const message = `scope extraction failed for ${filePath}: ${
       err instanceof Error ? err.message : String(err)
     }`;
-    if (onWarn !== undefined) onWarn(message);
+    if (onWarn !== undefined) {
+      try {
+        onWarn(message);
+      } catch (warnErr) {
+        logger.warn(
+          `scope extraction warning callback failed for ${filePath}: ${
+            warnErr instanceof Error ? warnErr.message : String(warnErr)
+          }`,
+        );
+      }
+    }
     logger.warn(message);
     return undefined;
   }

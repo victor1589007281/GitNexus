@@ -24,6 +24,8 @@
  *      equality. An empty string in `argTypes[i]` means "unknown" and
  *      counts as a match. Mismatches disqualify. A non-empty typed
  *      result wins; otherwise return the arity-filtered candidates.
+ *      Unknown parameter slots may retain candidates whose known slots satisfy
+ *      the active exact/conversion stage; they are not exact-match evidence.
  *   4b. When the exact-type filter from step 4 returns empty AND a
  *       `conversionRankFn` is provided (via `hookCtx`), rank candidates
  *       via pairwise dominance comparison (ISO C++ [over.ics.rank]):
@@ -35,6 +37,11 @@
  *       candidates whose template constraints provably fail at the
  *       call site. Three-valued; `'unknown'` keeps the candidate
  *       (monotonicity).
+ *   4d. Conservative C++ template partial-order approximation. When
+ *       template-placeholder overloads remain tied, prefer a candidate
+ *       whose parameter shape is more specialized for the observed
+ *       argument shape (`T*` over `T`, `const T&` over `T`). Unknown or
+ *       incomparable shapes are left ambiguous.
  *   5. Empty input returns empty output.
  */
 
@@ -78,6 +85,13 @@ export interface OverloadNarrowingHookCtx {
   /** Conversion-rank scoring fallback (step 4b). Engages when the
    *  exact-type filter rejects every candidate. */
   readonly conversionRankFn?: ConversionRankFn;
+  /** Reject an empty conversion set when all argument and parameter slots are
+   * known. Used for block-scope declarations that prohibit ADL recovery. */
+  readonly incompatibleConversionsAreFinal?: boolean;
+  /** Per-language argument-type prefixes whose conversion-rank failures
+   *  should suppress genuinely ambiguous multi-overload sets instead of
+   *  falling back to arity-only candidates. */
+  readonly conversionOnlyArgTypePrefixes?: readonly string[];
   /** Constraint filter (step 4c). Drops candidates whose template
    *  guards (SFINAE `enable_if_t`, C++20 `requires`, future Rust
    *  trait bounds, etc.) provably fail at the call site. Three-valued
@@ -162,8 +176,8 @@ export function narrowOverloadCandidates(
       // pairwise dominance: F1 beats F2 only when F1 is not worse for
       // every arg and better for at least one. Non-dominated candidates
       // are returned; multiple survivors are genuinely ambiguous. When
-      // ranking also yields empty, fall through to the arity-filtered
-      // `candidates` set — matches pre-#1606 behavior.
+      // ranking also yields empty, retain the legacy arity fallback unless
+      // the caller requires a definitive conversion verdict with known slots.
       const ranked = rankByConversion(
         candidates,
         argTypes,
@@ -171,6 +185,60 @@ export function narrowOverloadCandidates(
         hookCtx.argumentTypeClasses,
       );
       if (ranked.length > 0) result = ranked;
+      else if (
+        hookCtx.incompatibleConversionsAreFinal === true &&
+        argTypes.every((type) => type !== '') &&
+        candidates.every((candidate) => {
+          const params = candidate.parameterTypes;
+          return (
+            params !== undefined &&
+            argTypes.every((_, index) => {
+              const type = parameterTypeAt(params, index);
+              return type !== undefined && type !== '';
+            })
+          );
+        })
+      ) {
+        result = [];
+      } else if (
+        candidates.length > 1 &&
+        hasConversionOnlyArgType(argTypes, hookCtx.conversionOnlyArgTypePrefixes)
+      ) {
+        result = [];
+      }
+    }
+
+    // Missing parameter slots remain possible, but cannot establish an exact
+    // match and bypass conversion ranking for other viable overloads.
+    const unknownParameterMatches = candidates.filter((candidate) => {
+      const params = candidate.parameterTypes;
+      if (params === undefined || !params.slice(0, argTypes.length).includes('')) return false;
+      for (let i = 0; i < argTypes.length && i < params.length; i++) {
+        if (argTypes[i] === '' || params[i] === '') continue;
+        if (
+          exactTypeSlotMatches(
+            argTypes[i],
+            params[i],
+            hookCtx?.argumentTypeClasses?.[i],
+            candidate.parameterTypeClasses?.[i],
+          )
+        )
+          continue;
+        if (typed.length > 0) return false;
+        const rank = hookCtx?.conversionRankFn?.(
+          argTypes[i],
+          params[i],
+          hookCtx.argumentTypeClasses?.[i],
+          candidate.parameterTypeClasses?.[i],
+        );
+        if (rank === undefined || !Number.isFinite(rank)) return false;
+      }
+      return true;
+    });
+    if (unknownParameterMatches.length > 0 && result.length > 0) {
+      result = candidates.filter(
+        (candidate) => result.includes(candidate) || unknownParameterMatches.includes(candidate),
+      );
     }
   }
 
@@ -205,7 +273,24 @@ export function narrowOverloadCandidates(
     });
   }
 
+  if (result.length > 1 && argTypes !== undefined && argTypes.length > 0) {
+    const partiallyOrdered = rankByTemplatePartialOrdering(
+      result,
+      argTypes,
+      hookCtx?.argumentTypeClasses,
+    );
+    if (partiallyOrdered !== undefined) result = partiallyOrdered;
+  }
+
   return result;
+}
+
+function hasConversionOnlyArgType(
+  argTypes: readonly string[],
+  prefixes: readonly string[] | undefined,
+): boolean {
+  if (prefixes === undefined || prefixes.length === 0) return false;
+  return argTypes.some((type) => prefixes.some((prefix) => type.startsWith(prefix)));
 }
 
 function exactTypeSlotMatches(
@@ -324,6 +409,109 @@ function pairwiseCompare(a: readonly number[], b: readonly number[]): -1 | 0 | 1
     if (a[i] < b[i]) aBetter = true;
     else if (b[i] < a[i]) bBetter = true;
     if (aBetter && bBetter) return 0; // incomparable — early exit
+  }
+  if (aBetter && !bBetter) return -1;
+  if (bBetter && !aBetter) return 1;
+  return 0;
+}
+
+/**
+ * Closed-table approximation of C++ function-template partial ordering.
+ *
+ * Full `[temp.func.order]` requires template argument deduction. GitNexus
+ * keeps this graph-safe by recognizing only syntactic placeholder shapes
+ * that the C++ parameter sidecar already preserves:
+ *   - `T*` is more specialized than `T` for pointer arguments.
+ *
+ * Anything with unknown argument shape, non-template parameter spelling, or
+ * incomparable specialized shapes stays ambiguous so callers suppress. The
+ * placeholder detector is intentionally narrow: lowercase template parameters
+ * are left ambiguous rather than guessed.
+ */
+function rankByTemplatePartialOrdering(
+  candidates: readonly SymbolDefinition[],
+  argTypes: readonly string[],
+  argTypeClasses?: readonly ParameterTypeClass[],
+): readonly SymbolDefinition[] | undefined {
+  if (argTypeClasses === undefined) return undefined;
+
+  const viable: Array<{ def: SymbolDefinition; ranks: number[] }> = [];
+  for (const def of candidates) {
+    const params = def.parameterTypes;
+    const paramClasses = def.parameterTypeClasses;
+    if (params === undefined || paramClasses === undefined) continue;
+
+    const ranks: number[] = [];
+    let sawTemplateSlot = false;
+    let ok = true;
+    for (let i = 0; i < argTypes.length; i++) {
+      const paramType = parameterTypeAt(params, i);
+      const paramClass = parameterTypeClassAt(paramClasses, i);
+      const argClass = argTypeClasses[i];
+      if (paramType === undefined || paramClass === undefined || argClass === undefined) {
+        ok = false;
+        break;
+      }
+
+      const rank = templatePartialOrderSlotRank(paramType, paramClass, argClass);
+      if (rank === undefined) {
+        ok = false;
+        break;
+      }
+      sawTemplateSlot ||= isTemplatePlaceholder(paramType);
+      ranks.push(rank);
+    }
+    if (ok && sawTemplateSlot) viable.push({ def, ranks });
+  }
+  if (viable.length === 0) return undefined;
+  if (viable.length !== candidates.length) return [];
+  if (viable.length <= 1) return viable.map((v) => v.def);
+
+  const dominated = new Set<number>();
+  for (let i = 0; i < viable.length; i++) {
+    if (dominated.has(i)) continue;
+    for (let j = i + 1; j < viable.length; j++) {
+      if (dominated.has(j)) continue;
+      const cmp = compareSpecializationRanks(viable[i].ranks, viable[j].ranks);
+      if (cmp < 0) dominated.add(j);
+      else if (cmp > 0) dominated.add(i);
+    }
+  }
+  return viable.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+}
+
+function templatePartialOrderSlotRank(
+  paramType: string,
+  paramClass: ParameterTypeClass,
+  argClass: ParameterTypeClass,
+): number | undefined {
+  if (!isTemplatePlaceholder(paramType)) return undefined;
+  if (argClass.indirection === 'unknown' || paramClass.indirection === 'unknown') {
+    return undefined;
+  }
+  if (isPointerShape(paramClass)) {
+    return isPointerShape(argClass) ? 3 : undefined;
+  }
+  if (paramClass.indirection === 'value') return 1;
+  return undefined;
+}
+
+function isTemplatePlaceholder(typeName: string): boolean {
+  return /^[A-Z]\w*$/.test(typeName);
+}
+
+/**
+ * Higher specialization rank is better. Returns -1 when `a` dominates `b`,
+ * +1 when `b` dominates `a`, and 0 for ties / incomparable vectors.
+ */
+function compareSpecializationRanks(a: readonly number[], b: readonly number[]): -1 | 0 | 1 {
+  let aBetter = false;
+  let bBetter = false;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i] > b[i]) aBetter = true;
+    else if (b[i] > a[i]) bBetter = true;
+    if (aBetter && bBetter) return 0;
   }
   if (aBetter && !bBetter) return -1;
   if (bBetter && !aBetter) return 1;

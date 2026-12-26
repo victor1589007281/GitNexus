@@ -19,7 +19,7 @@
  *          ↑
  *     model/semantic-model.ts                 — THIS FILE (orchestrator)
  *          ↑
- *     resolve.ts, call-processor.ts, resolution-context.ts, ...
+ *     resolve.ts, call-processor.ts, ...
  *
  * `symbol-table.ts` is a leaf — it never imports from `./model/`. This
  * file (semantic-model.ts) is the ONLY place where SymbolTable and the
@@ -93,12 +93,7 @@ import { createTypeRegistry } from './type-registry.js';
 import { createMethodRegistry } from './method-registry.js';
 import { createFieldRegistry } from './field-registry.js';
 import type { SymbolDefinition } from 'gitnexus-shared';
-import type {
-  SymbolTableReader,
-  SymbolTableWriter,
-  AddMetadata,
-  InternalSymbolTable,
-} from './symbol-table.js';
+import type { SymbolTableReader, SymbolTableWriter, AddMetadata } from './symbol-table.js';
 import { createSymbolTable } from './symbol-table.js';
 import { createRegistrationTable } from './registration-table.js';
 import type { ScopeResolutionIndexes } from './scope-resolution-indexes.js';
@@ -131,10 +126,8 @@ export interface SemanticModel {
   /**
    * Materialized scope-resolution indexes from RFC #909 Ring 2 PKG #921.
    *
-   * `undefined` until the finalize-orchestrator attaches them. While
-   * `undefined`, the legacy DAG is the sole resolution surface; once set,
-   * resolvers whose language has `REGISTRY_PRIMARY_<LANG>=true` consult
-   * these indexes instead.
+   * `undefined` until the finalize-orchestrator attaches them. Once set,
+   * the scope-resolution resolvers consult these indexes.
    *
    * The attach is a one-shot write (see `MutableSemanticModel`). Callers
    * holding a read-only `SemanticModel` handle see either `undefined` or
@@ -149,7 +142,7 @@ export interface SemanticModel {
 
 /** Mutable variant — exposes the MutableX registries, a Writer-typed
  *  `symbols` facade, and a full-cascade reset. This is the interface
- *  held by the lifecycle owner (pipeline, resolution-context); resolvers
+ *  held by the lifecycle owner (the parse pipeline); resolvers
  *  that only query should hold the narrower {@link SemanticModel}. */
 export interface MutableSemanticModel extends SemanticModel {
   readonly types: MutableTypeRegistry;
@@ -169,16 +162,6 @@ export interface MutableSemanticModel extends SemanticModel {
    * fresh re-ingestion to attach a new bundle.
    */
   attachScopeIndexes(indexes: ScopeResolutionIndexes): void;
-  /** Serialize the model's registries and symbol table to plain arrays. */
-  snapshot(): {
-    symbols: ReturnType<InternalSymbolTable['snapshot']>;
-    types: ReturnType<MutableTypeRegistry['snapshot']>;
-    methods: ReturnType<MutableMethodRegistry['snapshot']>;
-    fields: ReturnType<MutableFieldRegistry['snapshot']>;
-    attachedScopes: ScopeResolutionIndexes | undefined;
-  };
-  /** Restore the model from a {@link snapshot} result. */
-  restore(data: ReturnType<MutableSemanticModel['snapshot']>): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -274,23 +257,6 @@ export const createSemanticModel = (): MutableSemanticModel => {
     getStats: rawSymbols.getStats,
   };
 
-  const snapshot = () => ({
-    symbols: rawSymbols.snapshot(),
-    types: types.snapshot(),
-    methods: methods.snapshot(),
-    fields: fields.snapshot(),
-    attachedScopes,
-  });
-
-  const restore = (data: ReturnType<typeof snapshot>) => {
-    cascadeClear();
-    rawSymbols.restore(data.symbols);
-    types.restore(data.types);
-    methods.restore(data.methods);
-    fields.restore(data.fields);
-    attachedScopes = data.attachedScopes;
-  };
-
   return {
     types,
     methods,
@@ -301,7 +267,5 @@ export const createSemanticModel = (): MutableSemanticModel => {
     },
     clear: cascadeClear,
     attachScopeIndexes,
-    snapshot,
-    restore,
   };
 };

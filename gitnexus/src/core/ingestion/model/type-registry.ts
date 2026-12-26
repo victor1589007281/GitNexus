@@ -16,7 +16,7 @@ const EMPTY: readonly SymbolDefinition[] = Object.freeze([]);
 
 export interface TypeRegistry {
   /**
-   * Look up class-like definitions (Class, Struct, Interface, Enum, Record, Trait)
+   * Look up class-like definitions (Class, Protocol, Category, Struct, Interface, Enum, Record, Trait)
    * by simple name. Returns all matching definitions across files
    * (e.g. partial classes). Returned array is a view into the live
    * internal index — do not mutate.
@@ -45,12 +45,6 @@ export interface TypeRegistry {
    * enums/typedefs/etc. that the caller's `acceptedKinds` includes.
    */
   lookupAllByOwner(ownerNodeId: string, simpleName: string): readonly SymbolDefinition[];
-
-  /**
-   * Export a serializable snapshot of the owner-keyed nested-type index.
-   * Keys are `${ownerNodeId}\x00${simpleName}`; values are the definition array.
-   */
-  snapshotByOwner(): Array<[string, readonly SymbolDefinition[]]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -66,15 +60,6 @@ export interface MutableTypeRegistry extends TypeRegistry {
   registerByOwner(ownerNodeId: string, simpleName: string, def: SymbolDefinition): void;
   /** Clear all entries. */
   clear(): void;
-  /** Serialize all indexes to plain arrays. */
-  snapshot(): {
-    classByName: [string, SymbolDefinition[]][];
-    classByQualifiedName: [string, SymbolDefinition[]][];
-    implByName: [string, SymbolDefinition[]][];
-    nestedByOwner: [string, SymbolDefinition[]][];
-  };
-  /** Restore indexes from a {@link snapshot} result. */
-  restore(data: ReturnType<MutableTypeRegistry['snapshot']>): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -85,7 +70,7 @@ export const createTypeRegistry = (): MutableTypeRegistry => {
   const classByName = new Map<string, SymbolDefinition[]>();
   const classByQualifiedName = new Map<string, SymbolDefinition[]>();
   const implByName = new Map<string, SymbolDefinition[]>();
-  const nestedByOwner = new Map<string, SymbolDefinition[]>();
+  const nestedByOwner = new Map<string, Map<string, SymbolDefinition[]>>();
 
   const lookupClassByName = (name: string): SymbolDefinition[] => {
     return classByName.get(name) ?? [];
@@ -103,11 +88,7 @@ export const createTypeRegistry = (): MutableTypeRegistry => {
     ownerNodeId: string,
     simpleName: string,
   ): readonly SymbolDefinition[] => {
-    return nestedByOwner.get(`${ownerNodeId}\0${simpleName}`) ?? EMPTY;
-  };
-
-  const snapshotByOwner = (): Array<[string, readonly SymbolDefinition[]]> => {
-    return Array.from(nestedByOwner.entries());
+    return nestedByOwner.get(ownerNodeId)?.get(simpleName) ?? EMPTY;
   };
 
   const registerClass = (name: string, qualifiedName: string, def: SymbolDefinition): void => {
@@ -140,12 +121,16 @@ export const createTypeRegistry = (): MutableTypeRegistry => {
     simpleName: string,
     def: SymbolDefinition,
   ): void => {
-    const key = `${ownerNodeId}\0${simpleName}`;
-    const existing = nestedByOwner.get(key);
+    let byName = nestedByOwner.get(ownerNodeId);
+    if (!byName) {
+      byName = new Map();
+      nestedByOwner.set(ownerNodeId, byName);
+    }
+    const existing = byName.get(simpleName);
     if (existing) {
       existing.push(def);
     } else {
-      nestedByOwner.set(key, [def]);
+      byName.set(simpleName, [def]);
     }
   };
 
@@ -156,35 +141,14 @@ export const createTypeRegistry = (): MutableTypeRegistry => {
     nestedByOwner.clear();
   };
 
-  const snapshot = () => ({
-    classByName: [...classByName.entries()],
-    classByQualifiedName: [...classByQualifiedName.entries()],
-    implByName: [...implByName.entries()],
-    nestedByOwner: [...nestedByOwner.entries()],
-  });
-
-  const restore = (data: ReturnType<typeof snapshot>) => {
-    classByName.clear();
-    classByQualifiedName.clear();
-    implByName.clear();
-    nestedByOwner.clear();
-    for (const [k, v] of data.classByName) classByName.set(k, v);
-    for (const [k, v] of data.classByQualifiedName) classByQualifiedName.set(k, v);
-    for (const [k, v] of data.implByName) implByName.set(k, v);
-    for (const [k, v] of data.nestedByOwner) nestedByOwner.set(k, v);
-  };
-
   return {
     lookupClassByName,
     lookupClassByQualifiedName,
     lookupImplByName,
     lookupAllByOwner,
-    snapshotByOwner,
     registerClass,
     registerImpl,
     registerByOwner,
     clear,
-    snapshot,
-    restore,
   };
 };

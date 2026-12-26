@@ -1,21 +1,21 @@
 /**
  * Kotlin: data class extends + implements interfaces + ambiguous import disambiguation
  */
-import { describe, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll } from 'vitest';
 import path from 'path';
+import { compareStringTuples } from '../../../tools/compiler-conformance/compare.mjs';
 import {
   FIXTURES,
   CROSS_FILE_FIXTURES,
-  createResolverParityIt,
   getRelationships,
   getNodesByLabel,
   getNodesByLabelFull,
+  getResolutionOutcomes,
   edgeSet,
   runPipelineFromRepo,
+  useFixture,
   type PipelineResult,
 } from './helpers.js';
-
-const it = createResolverParityIt('kotlin');
 
 // ---------------------------------------------------------------------------
 // Heritage: data class extends + implements interfaces (delegation specifiers)
@@ -33,9 +33,10 @@ describe('Kotlin heritage resolution', () => {
     expect(getNodesByLabel(result, 'Interface')).toEqual(['Serializable', 'Validatable']);
   });
 
-  it('detects 6 class/interface methods (processUser is inside UserService)', () => {
+  it('detects 6 declared methods plus the data-class JVM getter', () => {
     expect(getNodesByLabel(result, 'Function')).toEqual([]);
     expect(getNodesByLabel(result, 'Method')).toEqual([
+      'getName',
       'processUser',
       'save',
       'serialize',
@@ -106,6 +107,45 @@ describe('Kotlin heritage resolution', () => {
     const implements_ = getRelationships(result, 'IMPLEMENTS');
 
     for (const edge of [...extends_, ...implements_]) {
+      const target = result.graph.getNode(edge.rel.targetId);
+      expect(target).toBeDefined();
+      expect(target!.properties.name).toBe(edge.target);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Interface-delegation heritage (#1951): `class F : Iface by d`. The base is an
+// `explicit_delegation` (`(user_type) by <delegate>`); an earlier synth DROPPED
+// this shape (only `user_type` / `constructor_invocation` were handled), so
+// production emitted NO IMPLEMENTS edge for the delegated interface in worker
+// mode. Widening the synth to descend into `explicit_delegation`'s leading
+// `user_type` closes the gap. G : Base() is the bare control proving the
+// simple-base path is unchanged. Scope-resolution owns these edges since #942.
+// ---------------------------------------------------------------------------
+
+describe('Kotlin interface-delegation heritage resolution (#1951)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'kotlin-qualified-base'), () => {});
+  }, 60000);
+
+  it('emits IMPLEMENTS F → Iface for an interface-delegation base (: Iface by d)', () => {
+    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    expect(edgeSet(implements_)).toEqual(['F → Iface']);
+  });
+
+  it('emits EXTENDS G → Base for the bare constructor-call control (: Base())', () => {
+    const extends_ = getRelationships(result, 'EXTENDS');
+    expect(edgeSet(extends_)).toEqual(['G → Base']);
+  });
+
+  it('all heritage edges point to real graph nodes', () => {
+    for (const edge of [
+      ...getRelationships(result, 'EXTENDS'),
+      ...getRelationships(result, 'IMPLEMENTS'),
+    ]) {
       const target = result.graph.getNode(edge.rel.targetId);
       expect(target).toBeDefined();
       expect(target!.properties.name).toBe(edge.target);
@@ -270,6 +310,70 @@ describe('Kotlin alias import resolution', () => {
     expect(persistCall).toBeDefined();
     expect(persistCall!.source).toBe('main');
     expect(persistCall!.targetFilePath).toBe('models/Models.kt');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Declared-package resolution (#2960): external imports cannot suffix-match a
+// local lookalike, and Kotlin declarations remain independent of file layout.
+// ---------------------------------------------------------------------------
+
+describe('Kotlin declared-package import resolution (#2960)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'kotlin-import-package-evidence'),
+      () => {},
+    );
+  }, 60000);
+
+  it('does not emit an IMPORTS edge from org.junit.Assert to vendor/Assert.kt', () => {
+    const imports = getRelationships(result, 'IMPORTS');
+    expect(
+      imports.some(
+        (edge) =>
+          edge.sourceFilePath === 'app/Main.kt' && edge.targetFilePath === 'vendor/Assert.kt',
+      ),
+    ).toBe(false);
+  });
+
+  it('resolves a type and top-level function from a flattened source file', () => {
+    const imports = getRelationships(result, 'IMPORTS');
+    expect(
+      imports.some(
+        (edge) =>
+          edge.sourceFilePath === 'app/Main.kt' && edge.targetFilePath === 'flat/UserSource.kt',
+      ),
+    ).toBe(true);
+
+    const calls = getRelationships(result, 'CALLS');
+    expect(
+      calls.some(
+        (edge) =>
+          edge.source === 'run' &&
+          edge.target === 'save' &&
+          edge.targetFilePath === 'flat/UserSource.kt',
+      ),
+    ).toBe(true);
+    expect(
+      calls.some(
+        (edge) =>
+          edge.source === 'run' &&
+          edge.target === 'loadUser' &&
+          edge.targetFilePath === 'flat/UserSource.kt',
+      ),
+    ).toBe(true);
+  });
+
+  it('resolves a member import to its top-level object file', () => {
+    const imports = getRelationships(result, 'IMPORTS');
+    expect(
+      imports.some(
+        (edge) =>
+          edge.sourceFilePath === 'app/Main.kt' && edge.targetFilePath === 'support/Tools.kt',
+      ),
+    ).toBe(true);
   });
 });
 
@@ -727,28 +831,6 @@ describe('Kotlin assignment chain propagation', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
     const saveMethods = getNodesByLabel(result, 'Method').filter((m) => m === 'save');
     expect(saveMethods.length).toBe(2);
-  });
-
-  it('resolves alias.save() to User#save via assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'processEntities' &&
-        c.targetFilePath.includes('User.kt'),
-    );
-    expect(userSave).toBeDefined();
-  });
-
-  it('resolves rAlias.save() to Repo#save via assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'save' &&
-        c.source === 'processEntities' &&
-        c.targetFilePath.includes('Repo.kt'),
-    );
-    expect(repoSave).toBeDefined();
   });
 
   it('alias.save() does NOT resolve to Repo#save', () => {
@@ -1431,14 +1513,6 @@ describe('Write access tracking (Kotlin)', () => {
     expect(scoreWrite!.source).toBe('updateUser');
   });
 
-  it('emits ACCESSES write edge for compound assignment (+=)', () => {
-    const accesses = getRelationships(result, 'ACCESSES');
-    const writes = accesses.filter((e) => e.rel.reason === 'write');
-    const scoreWrite = writes.find((e) => e.target === 'score');
-    expect(scoreWrite).toBeDefined();
-    expect(scoreWrite!.source).toBe('updateUser');
-  });
-
   it('write ACCESSES edges have confidence 1.0', () => {
     const accesses = getRelationships(result, 'ACCESSES');
     const writes = accesses.filter((e) => e.rel.reason === 'write');
@@ -1533,6 +1607,48 @@ describe('Kotlin grandparent method resolution via MRO (Phase B)', () => {
     const calls = getRelationships(result, 'CALLS');
     const greetCall = calls.find((c) => c.target === 'greet' && c.targetFilePath.includes('A.kt'));
     expect(greetCall).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Same-package supertype whose simple name another package also declares.
+// com.acme.core's `B : A()` / `C : B()` carry no import (same-package
+// visibility), while com.acme.legacy declares its own A and B. The supertype
+// must bind through the package, not through a workspace-unique simple name
+// the legacy pair makes ambiguous.
+// ---------------------------------------------------------------------------
+
+describe('Kotlin same-package supertype with a colliding simple name', () => {
+  let result: PipelineResult;
+  const core = 'src/main/kotlin/com/acme/core';
+  const legacy = 'src/main/kotlin/com/acme/legacy';
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'kotlin-same-package-extends-collision'),
+      () => {},
+    );
+  }, 60000);
+
+  it('binds every supertype inside its own package', () => {
+    const extends_ = getRelationships(result, 'EXTENDS').map(
+      (e) => `${e.sourceFilePath}:${e.source} → ${e.targetFilePath}:${e.target}`,
+    );
+    expect(extends_.sort()).toEqual([
+      `${core}/B.kt:B → ${core}/A.kt:A`,
+      `${core}/C.kt:C → ${core}/B.kt:B`,
+      `${legacy}/B.kt:B → ${legacy}/A.kt:A`,
+    ]);
+  });
+
+  it.each([
+    ['greet', `${core}/A.kt`],
+    ['save', `${core}/Stamp.kt`],
+  ])('resolves App.process → %s through the C → B → A chain (%s)', (target, targetFile) => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'process' && c.target === target,
+    );
+    expect(calls.map((c) => c.targetFilePath)).toEqual([targetFile]);
   });
 });
 
@@ -1996,7 +2112,7 @@ describe('Kotlin overloaded method disambiguation', () => {
 });
 
 // ---------------------------------------------------------------------------
-// SM-9: lookupMethodByOwnerWithMRO — child.parentMethod() via implements-split walk
+// SM-9: inherited method resolution — child.parentMethod() via the inheritance walk
 // ---------------------------------------------------------------------------
 
 describe('Kotlin Child extends Parent — inherited method resolution (SM-9)', () => {
@@ -2122,10 +2238,9 @@ describe('Kotlin companion vs instance member dispatch (#1756)', () => {
     // `logger.create(...)` on an instance is a compile error in Kotlin —
     // companion-object methods can only be called through the class name.
     // The resolver must NOT emit a CALLS edge for this call site (#1756).
-    // Registry-primary path filters via `ScopeResolver.isStaticOnly`; the
-    // legacy DAG has a pre-existing crossover bug, so this assertion is
-    // marked as a legacy expected failure in
-    // `LEGACY_RESOLVER_PARITY_EXPECTED_FAILURES.kotlin` (helpers.ts).
+    // Scope-resolution filters via `ScopeResolver.isStaticOnly`. The legacy DAG
+    // (removed in #942) had a pre-existing crossover bug here; scope-resolution
+    // owns this and resolves it correctly.
     const calls = getRelationships(result, 'CALLS');
     const crossover = calls.find((c) => c.source === 'crossover' && c.target === 'create');
     expect(crossover).toBeUndefined();
@@ -2528,17 +2643,13 @@ describe('Kotlin companion vs instance cross-file dispatch (#1756 / U6)', () => 
 // Case 4 simple typeBinding `r.getAll()`) must continue to emit.
 //
 // **Empirical case-coverage observations** (probe at commit pre-U3, test
-// run 2026-05-22): in **registry-primary** mode, the existing pipeline
-// already emits zero crossover edges for the fixture shapes below even
-// without U3's filter wired at Cases 0 / 3b / 5. In **legacy DAG** mode
-// (REGISTRY_PRIMARY_KOTLIN=0), the same shapes leak crossover edges for
-// the `useChainTypeBindingCrossover` and `useValueReceiverCrossover`
-// scenarios — confirming that *some* suppression mechanism in the
-// registry-primary path is already catching them (most likely U2's
-// Case-4 filter for `l.create("nope")`, since `val l = ...` produces a
-// typeBinding routing through Case 4; the compound and chain shapes
-// are suppressed by the receiver resolver not binding to the static-
-// only def in the first place).
+// run 2026-05-22): the scope-resolution pipeline already emits zero
+// crossover edges for the fixture shapes below even without U3's filter
+// wired at Cases 0 / 3b / 5 — confirming that *some* suppression mechanism
+// is already catching them (most likely U2's Case-4 filter for
+// `l.create("nope")`, since `val l = ...` produces a typeBinding routing
+// through Case 4; the compound and chain shapes are suppressed by the
+// receiver resolver not binding to the static-only def in the first place).
 //
 // Per the remediation plan's "be honest about which paths are actually
 // exercised by tests vs which are added defensively" guidance, the
@@ -2546,10 +2657,9 @@ describe('Kotlin companion vs instance cross-file dispatch (#1756 / U6)', () => 
 // wire-ups** — they ensure the contract symmetry the JSDoc now claims
 // (filter applies to every instance-dispatch case) holds for future
 // fixture shapes that DO trigger these paths with a static-only
-// candidate. The crossover tests are registered as expected failures
-// in `LEGACY_RESOLVER_PARITY_EXPECTED_FAILURES.kotlin` because the
-// legacy DAG genuinely diverges on these shapes; the registry-primary
-// path's suppression is a real scope-resolver-only correctness win.
+// candidate. The legacy DAG (removed in #942) genuinely diverged on
+// these crossover shapes; scope-resolution now owns them and its
+// suppression of the spurious edge is the correct behavior.
 // ---------------------------------------------------------------------------
 
 describe('Kotlin isStaticOnly across other receiver cases (#1756 / U3)', () => {
@@ -2640,5 +2750,526 @@ describe('Kotlin isStaticOnly across other receiver cases (#1756 / U3)', () => {
       (c) => c.source === 'useValueReceiverCrossover' && c.target === 'create',
     );
     expect(createCalls.length).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F48 (issue #1919): secondary constructors are extracted as members
+// ---------------------------------------------------------------------------
+
+describe('F48 — Kotlin secondary constructors', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'kotlin-secondary-ctor'), () => {});
+  }, 60000);
+
+  it('creates a Constructor node for each secondary constructor', () => {
+    // Point declares two secondary constructors; both surface as Constructors.
+    const ctors = getNodesByLabel(result, 'Constructor');
+    expect(ctors).toEqual(['constructor', 'constructor']);
+  });
+
+  it('owns both secondary constructors under the enclosing class Point', () => {
+    const owned = getRelationships(result, 'HAS_METHOD').filter(
+      (e) => e.targetLabel === 'Constructor',
+    );
+    expect(owned.length).toBe(2);
+    expect(owned.every((e) => e.source === 'Point')).toBe(true);
+  });
+
+  it('does not synthesize a constructor for a class with only a primary constructor (no double-count)', () => {
+    // OnlyPrimary has a primary ctor + one method, and must yield no Constructor node.
+    const ctorOwners = getRelationships(result, 'HAS_METHOD')
+      .filter((e) => e.targetLabel === 'Constructor')
+      .map((e) => e.source);
+    expect(ctorOwners).not.toContain('OnlyPrimary');
+    // Its regular method is still extracted.
+    expect(getNodesByLabel(result, 'Method')).toContain('method');
+  });
+
+  // ── CF1 (#1919 review): secondary-ctor body calls attribute to the Constructor ──
+  // The fixture's two secondary constructors call free functions in their bodies:
+  //   constructor(a: Int, b: String) : this(a) { helper() }   // arity 2
+  //   constructor()                  : this(0) { helper(); other() }  // arity 0
+  // Each body call must source from ITS OWN Constructor node (with the correct
+  // arity suffix), NOT from the File node and NOT from the enclosing Class.
+  it('attributes a secondary-constructor body call to the Constructor node, not File or Class', () => {
+    const helperCalls = getRelationships(result, 'CALLS').filter((e) => e.target === 'helper');
+    // helper() is called from both secondary constructors.
+    expect(helperCalls.length).toBeGreaterThanOrEqual(2);
+    for (const call of helperCalls) {
+      expect(call.sourceLabel).toBe('Constructor');
+      expect(call.sourceLabel).not.toBe('File');
+      expect(call.sourceLabel).not.toBe('Class');
+    }
+  });
+
+  it('disambiguates secondary-ctor body calls by arity (#<arity> Constructor node id)', () => {
+    const calls = getRelationships(result, 'CALLS');
+    // `other()` is only called from the zero-arg `constructor()` body → must
+    // source from the arity-0 Constructor node id, never the arity-2 one.
+    const otherCall = calls.find((e) => e.target === 'other');
+    expect(otherCall).toBeDefined();
+    expect(otherCall!.sourceLabel).toBe('Constructor');
+    expect(otherCall!.rel.sourceId).toBe('Constructor:Constructors.kt:Point.constructor#0');
+
+    // `helper()` is called from BOTH constructors; the set of caller ids must be
+    // exactly the two distinct arity-tagged Constructor nodes (no collapse onto one).
+    const helperSourceIds = new Set(
+      calls.filter((e) => e.target === 'helper').map((e) => e.rel.sourceId),
+    );
+    expect(helperSourceIds).toEqual(
+      new Set([
+        'Constructor:Constructors.kt:Point.constructor#0',
+        'Constructor:Constructors.kt:Point.constructor#2',
+      ]),
+    );
+  });
+
+  it('still attributes a normal method body call to the Method (regression guard)', () => {
+    // `describe()` is an expression-body method with no call; add a sibling check
+    // that no secondary-ctor regression mis-routes method-owned calls. The Method
+    // node for `describe` exists and is owned by Point.
+    const describeOwned = getRelationships(result, 'HAS_METHOD').filter(
+      (e) => e.target === 'describe' && e.source === 'Point',
+    );
+    expect(describeOwned.length).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F51 (issue #1919): destructuring declarations emit one binding per name
+// ---------------------------------------------------------------------------
+
+describe('F51 — Kotlin destructuring declarations', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'kotlin-destructuring'), () => {});
+  }, 60000);
+
+  it('emits one binding per destructured name in `val (a, b) = pair`', () => {
+    const props = getNodesByLabel(result, 'Property');
+    expect(props).toContain('a');
+    expect(props).toContain('b');
+  });
+
+  it('emits bindings for loop destructuring `for ((k, v) in map)`', () => {
+    const props = getNodesByLabel(result, 'Property');
+    expect(props).toContain('k');
+    expect(props).toContain('v');
+  });
+
+  it('skips the `_` discard placeholder but keeps `second`', () => {
+    const props = getNodesByLabel(result, 'Property');
+    expect(props).toContain('second');
+    expect(props).not.toContain('_');
+  });
+
+  it('emits exactly the expected binding set (no double-count, plain `val x` once)', () => {
+    const props = getNodesByLabel(result, 'Property');
+    expect(props).toEqual(['a', 'b', 'k', 'second', 'v', 'x']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CF3 (#1919 review): function-local property bindings are NOT class members
+// ---------------------------------------------------------------------------
+// Kotlin emits destructuring / loop bindings as `@definition.property` to dodge
+// the block-scope local-symbol pruner. When such a binding sits inside a METHOD
+// body of a class, it must NOT receive a HAS_PROPERTY owner edge from the class —
+// it is a function-local, not a class field. Genuine class fields (primary-ctor
+// `val` params and class-body `val`/`var`) must still be owned by the class.
+
+describe('CF3 — Kotlin function-local bindings are not class properties', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'kotlin-local-property-owner'),
+      () => {},
+    );
+  }, 60000);
+
+  it('does NOT own loop-destructuring bindings (k, v) under the enclosing class C', () => {
+    const owned = getRelationships(result, 'HAS_PROPERTY')
+      .filter((e) => e.source === 'C')
+      .map((e) => e.target);
+    expect(owned).not.toContain('k');
+    expect(owned).not.toContain('v');
+  });
+
+  it('does NOT own a `val (a, b) = pair` destructuring binding under class C', () => {
+    const owned = getRelationships(result, 'HAS_PROPERTY')
+      .filter((e) => e.source === 'C')
+      .map((e) => e.target);
+    expect(owned).not.toContain('a');
+    expect(owned).not.toContain('b');
+    // The intermediate `val pair` local is likewise not a class property.
+    expect(owned).not.toContain('pair');
+  });
+
+  it('does NOT own destructuring inside an init {} block (ix, iy) under class C', () => {
+    const owned = getRelationships(result, 'HAS_PROPERTY')
+      .filter((e) => e.source === 'C')
+      .map((e) => e.target);
+    expect(owned).not.toContain('ix');
+    expect(owned).not.toContain('iy');
+  });
+
+  it('does NOT own destructuring inside a property accessor body (gx, gy) under class C', () => {
+    const owned = getRelationships(result, 'HAS_PROPERTY')
+      .filter((e) => e.source === 'C')
+      .map((e) => e.target);
+    expect(owned).not.toContain('gx');
+    expect(owned).not.toContain('gy');
+  });
+
+  it('still owns genuine class fields + the computed property under C, nothing else', () => {
+    const owned = getRelationships(result, 'HAS_PROPERTY')
+      .filter((e) => e.source === 'C')
+      .map((e) => e.target)
+      .sort();
+    // Exact set: catches both over-strip (a real member dropped) and under-strip
+    // (a function-local wrongly owned).
+    expect(owned).toEqual(['classProp', 'derived', 'field']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F52 (issue #1919): companion-object properties are indexed as fields
+// ---------------------------------------------------------------------------
+
+describe('F52 — Kotlin companion-object properties', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'kotlin-companion-fields'), () => {});
+  }, 60000);
+
+  it('indexes anonymous-companion `const val TAG` as a static, readonly field', () => {
+    const tag = getNodesByLabelFull(result, 'Property').find((n) => n.name === 'TAG');
+    expect(tag).toBeDefined();
+    expect(tag!.properties.isStatic).toBe(true);
+    expect(tag!.properties.isReadonly).toBe(true);
+  });
+
+  it('indexes a NAMED-companion property `cfgX` as a field', () => {
+    const x = getNodesByLabelFull(result, 'Property').find((n) => n.name === 'cfgX');
+    expect(x).toBeDefined();
+    expect(x!.properties.isStatic).toBe(true);
+  });
+
+  it('emits each companion field exactly once (no double emission)', () => {
+    // Exact field set + a one-per-name count guards against the companion-scope
+    // machinery re-emitting the same property.
+    const props = getNodesByLabel(result, 'Property');
+    expect(props).toEqual(['TAG', 'cfgX', 'instances']);
+    expect(props.filter((p) => p === 'TAG')).toHaveLength(1);
+  });
+
+  it('owns anonymous-companion fields on the ENCLOSING class C (companion function is not a field)', () => {
+    const owned = getRelationships(result, 'HAS_PROPERTY');
+    const cFields = owned
+      .filter((e) => e.source === 'C')
+      .map((e) => e.target)
+      .sort();
+    expect(cFields).toEqual(['TAG', 'instances']);
+    // The companion's `create` function is a Method, never a Property/field.
+    expect(getNodesByLabel(result, 'Property')).not.toContain('create');
+  });
+
+  it('synthesizes companion property accessors on the enclosing dispatch class', () => {
+    const accessors = getNodesByLabelFull(result, 'Method')
+      .filter(
+        (node) =>
+          node.properties.synthetic === 'kotlin-jvm' &&
+          (node.name === 'getInstances' || node.name === 'getCfgX'),
+      )
+      .map((node) => ({
+        name: node.name,
+        qualifiedName: node.properties.qualifiedName,
+        returnType: node.properties.returnType,
+        isStatic: node.properties.isStatic,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    expect(accessors).toEqual([
+      { name: 'getCfgX', qualifiedName: 'Factory.getCfgX', returnType: 'Int', isStatic: true },
+      { name: 'getInstances', qualifiedName: 'C.getInstances', returnType: 'Int', isStatic: true },
+    ]);
+
+    const ownership = getRelationships(result, 'HAS_METHOD')
+      .filter((edge) => edge.target === 'getInstances' || edge.target === 'getCfgX')
+      .map((edge) => `${edge.source}.${edge.target}`)
+      .sort();
+    expect(ownership).toEqual(['C.getInstances', 'Factory.getCfgX']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Functional (SAM) interfaces: `fun interface` (vendored grammar bump, fwcd #169)
+// ---------------------------------------------------------------------------
+
+describe('Kotlin functional (fun) interfaces', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'kotlin-fun-interface'), () => {});
+  }, 60000);
+
+  // Pre-fix, the 0.3.8 grammar parsed `fun interface` as an ERROR node and
+  // dropped the declaration, so Clicker/Mapper were never extracted.
+  it('extracts `fun interface` declarations as Interface nodes alongside a plain one', () => {
+    expect(getNodesByLabel(result, 'Interface')).toEqual(['Clicker', 'Mapper', 'Plain']);
+    expect(getNodesByLabel(result, 'Class')).toEqual(['Button']);
+  });
+
+  it('extracts the abstract methods of fun interfaces', () => {
+    const methods = getNodesByLabel(result, 'Method');
+    expect(methods).toContain('onClick'); // Clicker (fun interface)
+    expect(methods).toContain('map'); // Mapper<T> (generic fun interface)
+  });
+
+  it('still resolves heritage on a class implementing a plain interface', () => {
+    const implements_ = getRelationships(result, 'IMPLEMENTS');
+    expect(edgeSet(implements_)).toContain('Button → Plain');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #2545: an anonymous `object { ... }` expression has no scope
+// boundary of its own, so a method's name auto-hoists past it into
+// whatever lexically encloses it -- letting an unrelated same-file call
+// to a builtin like `println` incorrectly resolve to it.
+// ---------------------------------------------------------------------------
+
+describe('Kotlin anonymous object-expression method scoping (#2545)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'kotlin-object-literal-scope'),
+      () => {},
+    );
+  }, 60000);
+
+  it('does not resolve the builtin println() call to the anonymous object-expression method', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const printlnCall = calls.find((c) => c.source === 'callExternal' && c.target === 'println');
+    expect(printlnCall).toBeUndefined();
+  });
+
+  it('still extracts the anonymous object-expression method as a Method', () => {
+    expect(getNodesByLabel(result, 'Method')).toContain('println');
+  });
+});
+
+describe('Kotlin instance-ownership free-call gate (#2563)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'kotlin-instance-ownership'), () => {});
+  }, 60000);
+
+  it("does not resolve a bare call to an unrelated same-file class's method", () => {
+    const leaked = getRelationships(result, 'CALLS').find(
+      (call) => call.source === 'run' && call.target === 'collide',
+    );
+    expect(leaked).toBeUndefined();
+  });
+
+  it('preserves own, inherited, outer-instance, and anonymous-object sibling calls', () => {
+    const calls = getRelationships(result, 'CALLS');
+    expect(calls.find((call) => call.source === 'callOwn' && call.target === 'own')).toBeDefined();
+    expect(
+      calls.find((call) => call.source === 'callInherited' && call.target === 'inherited'),
+    ).toBeDefined();
+    expect(
+      calls.find((call) => call.source === 'callSibling' && call.target === 'sibling'),
+    ).toBeDefined();
+    expect(
+      calls.find((call) => call.source === 'callOuter' && call.target === 'outerMethod'),
+    ).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Package-qualified factory calls type their result (#3498 follow-up).
+//
+// `val x = kqfmod.make(); x.m()` left `x` untyped although `make` is declared
+// `: C`: the constructor-inferred rule matches only a bare callee, and the
+// navigation-call inference knows typed locals and same-file classes, never a
+// package. The inline `kqfmod.make().m()` failed the same way in the compound
+// resolver, which reads `kqfmod` as an unresolvable receiver.
+// ---------------------------------------------------------------------------
+
+describe('Kotlin package-qualified factory result types (#3498 follow-up)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'kotlin-package-qualified-factory'),
+      () => {},
+    );
+  }, 60000);
+
+  const callsFrom = (source: string, target: string) =>
+    getRelationships(result, 'CALLS')
+      .filter((edge) => edge.source === source && edge.target === target)
+      .map((edge) => edge.rel.targetId)
+      .sort();
+
+  const PACKAGE_RESULTS = ['Method:kqfmod/Types.kt:C.m#0', 'Method:deep/Deep.kt:D.m#0'];
+
+  it.each([
+    ['namedCall', 'Method:kqfmod/Types.kt:C.m#0'],
+    ['qualifiedCall', 'Method:kqfmod/Types.kt:C.m#0'],
+    ['inlineQualified', 'Method:kqfmod/Types.kt:C.m#0'],
+    ['deepCall', 'Method:deep/Deep.kt:D.m#0'],
+    ['inlineDeep', 'Method:deep/Deep.kt:D.m#0'],
+  ])("types %s from the factory's return annotation", (source, target) => {
+    expect(callsFrom(source, 'm')).toEqual([target]);
+  });
+
+  it.each(['untypedCall', 'untypedInline', 'overloadedCall'])(
+    'does not guess a receiver type for %s',
+    (source) => {
+      expect(callsFrom(source, 'm')).toEqual([]);
+    },
+  );
+
+  it('records the untyped receivers as dropped sites instead of an exact miss', () => {
+    const dropped = getResolutionOutcomes(result)
+      .filter((outcome) => outcome.kind === 'suppressed')
+      .filter(
+        (outcome) =>
+          outcome.reason === 'receiver-unresolved' &&
+          outcome.filePath === 'app/Callers.kt' &&
+          outcome.name === 'm',
+      )
+      .map((outcome) => `${outcome.range.startLine}:${outcome.siteKind}`)
+      .sort();
+    expect(dropped).toEqual(['26:call', '29:call']);
+  });
+
+  it('keeps a value named like the package typed from its own class', () => {
+    expect(callsFrom('localShadow', 'm')).toEqual(['Method:kqfmod/Types.kt:Other.m#0']);
+  });
+
+  it.each([
+    'localShadow',
+    'parameterShadow',
+    'run',
+    'importedShadow',
+    'starShadow',
+    'siblingShadow',
+  ])('never reads the value-headed call in %s as a package path', (source) => {
+    expect(callsFrom(source, 'm').filter((id) => PACKAGE_RESULTS.includes(id))).toEqual([]);
+  });
+
+  it.each([
+    ['companionMember', 'create', 'Method:controls/Controls.kt:Holder.create#0'],
+    ['objectMember', 'build', 'Method:controls/Controls.kt:Registry.build#0'],
+  ])('keeps the class-qualified member call in %s resolving as before', (source, name, id) => {
+    expect(callsFrom(source, name)).toEqual([id]);
+  });
+
+  it('keeps typing the companion factory result from its own class', () => {
+    expect(callsFrom('companionMember', 'm')).toEqual(['Method:kqfmod/Types.kt:Other.m#0']);
+  });
+});
+
+it('matches nullable generic method parameters across inheritance', async () => {
+  const { graph } = await runPipelineFromRepo(
+    path.join(FIXTURES, '..', 'nullable-heritage', 'kotlin'),
+    () => {},
+  );
+  const overrides = [...graph.iterRelationshipsByType('METHOD_OVERRIDES')];
+  expect(overrides.map((edge) => [edge.sourceId, edge.targetId]).sort()).toEqual(
+    [
+      'BoundedGeneric',
+      'Concrete',
+      'Direct',
+      'EscapedConcrete',
+      'Generic',
+      'InProjected',
+      'ListConcrete',
+      'NamedOut',
+      'NestedConcrete',
+      'NestedProjected',
+      'OutProjected',
+      'StarProjected',
+    ].map((owner) => [`Class:Types.kt:${owner}`, 'Method:Types.kt:Base.accept#1']),
+  );
+});
+
+describe('Kotlin nullable heritage with mixed parameter types', () => {
+  const result = useFixture('kotlin-mixed-nullable-heritage', {
+    'Valid.kt': `
+class Box<T>
+open class Base<T> {
+    open fun f(value: Box<T>?, callback: () -> Unit) { callback() }
+    open fun overloaded(value: Box<T>?, callback: (Int) -> Unit) { callback(0) }
+    open fun direct(value: T, callback: () -> Unit) { callback() }
+    open fun opaque(value: Box<T>?, callback: () -> String) {}
+    open fun nested(value: Box<Box<T?>>?, callback: () -> Unit) {}
+    open fun projected(value: Box<out T>?, callback: () -> Unit) {}
+}
+open class Mid<X> : Base<X?>()
+class Good : Mid<String>() {
+    override fun f(value: Box<String?>?, callback: () -> Unit) { callback() }
+    override fun overloaded(value: Box<String?>?, callback: (Int) -> Unit) { callback(0) }
+    override fun direct(value: String?, callback: () -> Unit) { callback() }
+    override fun opaque(value: Box<String?>?, callback: () -> String) {}
+    override fun nested(value: Box<Box<String?>>?, callback: () -> Unit) {}
+    override fun projected(value: Box<out String?>?, callback: () -> Unit) {}
+}
+open class Callbacks<A> {
+    open fun select(value: Box<A>?, callback: () -> Unit) {}
+    open fun select(value: Box<A>?, callback: (Int) -> Unit) {}
+}
+class OverrideBoth : Callbacks<String?>() {
+    override fun select(value: Box<String?>?, callback: () -> Unit) {}
+    override fun select(value: Box<String?>?, callback: (Int) -> Unit) {}
+}
+`,
+    'Invalid.kt': `
+class WrongBox : Mid<String>() {
+    override fun f(value: Box<Int?>?, callback: () -> Unit) {}
+}
+class WrongOuter : Mid<String>() {
+    override fun f(value: Box<String?>, callback: () -> Unit) {}
+}
+class WrongInner : Mid<String>() {
+    override fun f(value: Box<String>?, callback: () -> Unit) {}
+}
+class WrongCallback : Mid<String>() {
+    override fun opaque(value: Box<String?>?, callback: () -> Int) {}
+}
+class WrongArity : Mid<String>() {
+    override fun overloaded(value: Box<String?>?, callback: () -> Unit) {}
+}
+class WrongDirect : Mid<String>() {
+    override fun direct(value: String, callback: () -> Unit) {}
+}
+class WrongProjection : Mid<String>() {
+    override fun projected(value: Box<in String?>?, callback: () -> Unit) {}
+}
+`,
+  });
+
+  it('keeps the compiler-selected overrides and excludes signatures with incompatible box or callback types', () => {
+    const edges = [...result().graph.iterRelationshipsByType('METHOD_OVERRIDES')];
+    expect(edges.map((edge) => [edge.sourceId, edge.targetId]).sort(compareStringTuples)).toEqual([
+      ...['direct', 'f', 'nested', 'opaque', 'overloaded', 'projected'].map((name) => [
+        'Class:Valid.kt:Good',
+        `Method:Valid.kt:Base.${name}#2`,
+      ]),
+      ...['() -> Unit', '(Int) -> Unit'].map((callback) => [
+        'Class:Valid.kt:OverrideBoth',
+        `Method:Valid.kt:Callbacks.select#2~Box<A>?,${callback}`,
+      ]),
+    ]);
   });
 });

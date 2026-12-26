@@ -3,6 +3,11 @@ import * as fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import Parser from 'tree-sitter';
+import {
+  PROTO_GRPC_PLUGIN,
+  extractPackageFromTree,
+} from '../../../src/core/group/extractors/grpc-patterns/proto.js';
 
 const { parseSourceSafeSpy } = vi.hoisted(() => ({ parseSourceSafeSpy: vi.fn() }));
 
@@ -47,6 +52,49 @@ describe('GrpcExtractor', () => {
   });
 
   describe('proto file parsing', () => {
+    it('loads the native proto grammar and preserves syntax fields and service queries', () => {
+      expect(PROTO_GRPC_PLUGIN).not.toBeNull();
+      if (!PROTO_GRPC_PLUGIN) throw new Error('Vendored Protobuf grammar failed to initialize');
+      const plugin = PROTO_GRPC_PLUGIN;
+      const parser = new Parser();
+      parser.setLanguage(plugin.language);
+      const tree = parser.parse(`syntax = "proto3";
+package native.v1;
+service NativeService {
+  // rpc Removed (Request) returns (Response);
+  rpc Active (Request) returns (Response);
+}`);
+
+      expect(tree.rootNode.hasError).toBe(false);
+      const syntax = tree.rootNode.namedChildren.find((node) => node.type === 'syntax');
+      expect(syntax?.childForFieldName('version')?.text).toBe('"proto3"');
+      expect(extractPackageFromTree(tree)).toBe('native.v1');
+      expect(plugin.scan(tree).map((detection) => detection.symbolName)).toEqual([
+        'NativeService.Active',
+      ]);
+    });
+
+    it('excludes RPC declarations in comments and strings from the fallback map and contracts', async () => {
+      writeFile(
+        'api/commented-rpc.proto',
+        `syntax = "proto3";
+package commented;
+service Svc {
+  // rpc LineComment (Req) returns (Res);
+  /* rpc BlockComment (Req) returns (Res); */
+  option (description) = "rpc StringLiteral (Req) returns (Res);";
+  rpc Active (Req) returns (Res);
+}`,
+      );
+
+      // buildProtoMap always uses the manual parser, even when the native
+      // grammar is available. Assert it independently of plugin selection.
+      const services = await buildProtoMap(tmpDir);
+      expect(services.get('Svc')?.map((service) => service.methods)).toEqual([['Active']]);
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.map((contract) => contract.symbolName)).toEqual(['Svc.Active']);
+    });
+
     it('test_extract_proto_service_single_rpc_returns_provider', async () => {
       writeFile(
         'proto/auth.proto',
@@ -168,6 +216,19 @@ service ServiceB {
         'grpc::multi.ServiceB/MethodB1',
         'grpc::multi.ServiceB/MethodB2',
       ]);
+    });
+
+    it('keeps same-named services from sibling protos in different packages', async () => {
+      writeFile('api/a.proto', 'package a;\nservice Svc { rpc Get (R) returns (R); }');
+      writeFile('api/b.proto', 'package b;\nservice Svc { rpc Get (R) returns (R); }');
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      const ids = contracts
+        .filter((c) => c.role === 'provider')
+        .map((c) => `${c.symbolRef.filePath} ${c.contractId}`)
+        .sort();
+
+      expect(ids).toEqual(['api/a.proto grpc::a.Svc/Get', 'api/b.proto grpc::b.Svc/Get']);
     });
 
     it('test_extract_proto_with_nested_option_blocks_in_rpc', async () => {
@@ -345,42 +406,61 @@ func NewAuthClient(conn *grpc.ClientConn) pb.AuthServiceClient {
     });
   });
 
-  describe('Java detection', () => {
-    it('test_extract_java_grpc_service_annotation_returns_provider', async () => {
+  // ─── Java `option java_package` divergence ────────────────────
+  // Java protobuf projects frequently set
+  // `option java_package = "..."` to publish their generated Java
+  // classes under a namespace different from the proto `package`
+  // declaration. Google Cloud Java SDKs are the canonical example:
+  // proto `package google.cloud.speech.v1` + `option java_package =
+  // "com.google.cloud.speech.v1"`. Without specific handling, the
+  // import-derived FQN would reflect the Java namespace instead of
+  // the wire-protocol namespace and never match a provider's
+  // contract id.
+  //
+  // The cases below pin the four resolution branches in
+  // `detectionToContract`:
+  //
+  //   1. java_package translation (same-repo provider with the
+  //      option set; consumer in the same repo imports via the
+  //      java_package — the reverse index translates back to the
+  //      proto package);
+  //   2. proto-map cross-check (local proto exists for the same
+  //      service short name and AGREES with the import — both paths
+  //      produce the same FQN, marker confirms import path took
+  //      precedence);
+  //   2b. proto-map cross-check (local proto DISAGREES with the
+  //       import — the proto wins authoritatively, the import package
+  //       is recorded as `meta.importPackage` for diagnostics);
+  //   3. import-derived fallback known limitation (consumer repo
+  //      carries no proto AND the published proto sets a divergent
+  //      java_package — we cannot translate without the proto in
+  //      reach, so the FQN reflects the Java namespace and will not
+  //      match a provider repo. This is documented as a scope
+  //      limitation; the test pins the limitation to catch any
+  //      accidental change in behaviour).
+  describe('Java option java_package divergence', () => {
+    it('test_provider_proto_with_diverging_java_package_emits_proto_package_FQN', async () => {
+      // Provider side: proto declares both `package` and a
+      // different `option java_package`. The provider contract id
+      // must use the proto `package` — that's the wire identity any
+      // consumer (regardless of its language) will see at runtime.
       writeFile(
-        'src/main/java/AuthGrpcService.java',
-        `@GrpcService
-public class AuthGrpcService extends AuthServiceGrpc.AuthServiceImplBase {
-    @Override
-    public void login(LoginRequest req, StreamObserver<LoginResponse> obs) {}
+        'proto/speech.proto',
+        `syntax = "proto3";
+package google.cloud.speech.v1;
+option java_package = "com.google.cloud.speech.v1";
+service Speech {
+    rpc Recognize (RecognizeRequest) returns (RecognizeResponse);
 }`,
       );
 
       const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
       const providers = contracts.filter((c) => c.role === 'provider');
 
-      expect(providers.length).toBeGreaterThanOrEqual(1);
-      expect(providers[0].contractId).toContain('AuthService');
-      expect(providers[0].confidence).toBe(0.65);
-    });
-
-    it('test_extract_java_blocking_stub_returns_consumer', async () => {
-      writeFile(
-        'src/main/java/AuthClient.java',
-        `public class AuthClient {
-    private final AuthServiceGrpc.AuthServiceBlockingStub stub;
-    public AuthClient(ManagedChannel ch) {
-        this.stub = AuthServiceGrpc.newBlockingStub(ch);
-    }
-}`,
-      );
-
-      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
-      const consumers = contracts.filter((c) => c.role === 'consumer');
-
-      expect(consumers.length).toBeGreaterThanOrEqual(1);
-      expect(consumers[0].contractId).toContain('AuthService');
-      expect(consumers[0].confidence).toBe(0.55);
+      const recognize = providers.find((c) => c.contractId.endsWith('Speech/Recognize'));
+      expect(recognize).toBeDefined();
+      // Wire-protocol package, NOT the java_package value.
+      expect(recognize!.contractId).toBe('grpc::google.cloud.speech.v1.Speech/Recognize');
     });
   });
 
@@ -421,6 +501,281 @@ stub = auth_pb2_grpc.AuthServiceStub(channel)`,
       expect(consumers.length).toBeGreaterThanOrEqual(1);
       expect(consumers[0].contractId).toContain('AuthService');
       expect(consumers[0].confidence).toBe(0.55);
+    });
+
+    // #1186: test doubles are often named like stubs.
+    it('test_extract_python_test_double_without_grpc_import_is_ignored', async () => {
+      writeFile(
+        'tests/services/test_session_rule_service_purge.py',
+        `from app.services.session_rule_service import SessionRuleService
+
+
+class _CollectionStub:
+    def __init__(self):
+        self.deleted = []
+
+    def delete_many(self, query):
+        self.deleted.append(query)
+
+
+def test_purge_deletes_the_rules_of_a_session():
+    collection = _CollectionStub()
+    SessionRuleService(collection).purge("s1")
+    assert collection.deleted == [{"session_id": "s1"}]`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.filter((c) => c.role === 'consumer')).toHaveLength(0);
+    });
+
+    it('test_extract_python_imported_test_double_without_grpc_import_is_ignored', async () => {
+      writeFile(
+        'tests/services/test_session_service.py',
+        `from tests.fakes import SessionRepoStub
+from app.services.session_service import SessionService
+
+
+def test_close_marks_the_session_closed():
+    repo = SessionRepoStub()
+    SessionService(repo).close("s1")
+    assert repo.closed == ["s1"]`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.filter((c) => c.role === 'consumer')).toHaveLength(0);
+    });
+
+    it.each([
+      [
+        'called through self',
+        `import grpc
+
+
+class TestAuthClient:
+    class _RepoStub:
+        pass
+
+    def test_login(self):
+        return self._RepoStub()`,
+      ],
+      [
+        'that extends a generated stub under another name',
+        `from proto import auth_pb2_grpc
+
+
+class FakeAuthStub(auth_pb2_grpc.AuthServiceStub):
+    def Login(self, request, timeout=None):
+        return None
+
+
+def test_login(channel):
+    return FakeAuthStub(channel)`,
+      ],
+      [
+        'that extends a class of the same name outside gRPC',
+        `import grpc
+
+from tests import fakes
+
+
+class AuthServiceStub(fakes.AuthServiceStub):
+    pass
+
+
+def test_login():
+    return AuthServiceStub()`,
+      ],
+      [
+        'that extends a stub-named class that is not generated',
+        `import grpc
+
+from tests.fakes import BaseRepoStub
+
+
+class _AuthServiceStub(BaseRepoStub):
+    pass
+
+
+def test_login():
+    return _AuthServiceStub()`,
+      ],
+    ])(
+      'test_extract_python_test_double_in_a_grpc_file_is_ignored when %s',
+      async (_form, source) => {
+        writeFile('tests/test_client.py', source);
+
+        const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+        expect(contracts.filter((c) => c.role === 'consumer')).toHaveLength(0);
+      },
+    );
+
+    // The trade-off #1186 accepts: a betterproto package has no gRPC part in
+    // its name, so a file that only imports its stub is not detected.
+    it('test_extract_python_stub_without_any_grpc_import_is_not_detected', async () => {
+      writeFile(
+        'app/greeter.py',
+        `from .lib.helloworld import GreeterStub
+
+
+def greeter(channel):
+    return GreeterStub(channel)`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.filter((c) => c.role === 'consumer')).toHaveLength(0);
+    });
+
+    it('test_extract_python_stub_class_defined_in_a_grpc_file_is_ignored', async () => {
+      writeFile(
+        'tests/clients/test_auth_client.py',
+        `import grpc
+
+from app.clients.auth import AuthClient
+
+
+class _AuthServiceStub:
+    def Login(self, request, timeout=None):
+        raise grpc.RpcError()
+
+
+def test_login_maps_rpc_errors():
+    client = AuthClient(stub=_AuthServiceStub())
+    assert client.login("u", "p") is None`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      expect(contracts.filter((c) => c.role === 'consumer')).toHaveLength(0);
+    });
+
+    it.each([
+      [
+        'a stub imported from its generated module, with the channel passed in',
+        `from proto.orders_pb2_grpc import OrderServiceStub
+
+
+class OrdersClient:
+    def __init__(self, channel):
+        self.stub = OrderServiceStub(channel)`,
+        'grpc::OrderService/*',
+      ],
+      [
+        'an aliased generated module',
+        `import proto.billing_pb2_grpc as rpc
+
+
+def billing_client(channel):
+    return rpc.BillingServiceStub(channel)`,
+        'grpc::BillingService/*',
+      ],
+      [
+        'grpc.aio and a relative import',
+        `from grpc import aio
+
+from . import search_pb2_grpc
+
+
+async def search(query):
+    async with aio.insecure_channel("search:50051") as channel:
+        return await search_pb2_grpc.SearchServiceStub(channel).Search(query)`,
+        'grpc::SearchService/*',
+      ],
+      [
+        'a module generated for grpclib',
+        `from .helloworld_grpc import GreeterStub
+
+
+def greeter(channel):
+    return GreeterStub(channel)`,
+        'grpc::Greeter/*',
+      ],
+      [
+        'betterproto and a grpclib channel',
+        `from grpclib.client import Channel
+
+from .lib.helloworld import GreeterStub
+
+
+async def greet(name):
+    async with Channel("greeter", 50051) as channel:
+        return await GreeterStub(channel).say_hello(name=name)`,
+        'grpc::Greeter/*',
+      ],
+      [
+        'imports inside the function',
+        `def users_client(target):
+    import grpc
+    from proto import users_pb2_grpc
+
+    return users_pb2_grpc.UserServiceStub(grpc.insecure_channel(target))`,
+        'grpc::UserService/*',
+      ],
+      [
+        'a relative generated-module import alone',
+        `from . import search_pb2_grpc
+
+
+def client(channel):
+    return search_pb2_grpc.SearchServiceStub(channel)`,
+        'grpc::SearchService/*',
+      ],
+      [
+        'a call through the generated module next to a class of the same name',
+        `import proto.auth_pb2_grpc as rpc
+
+
+class AuthServiceStub:
+    pass
+
+
+def client(channel):
+    return rpc.AuthServiceStub(channel)`,
+        'grpc::AuthService/*',
+      ],
+      [
+        'a call through a dotted generated module next to a class of the same name',
+        `import proto.auth_pb2_grpc
+
+
+class AuthServiceStub:
+    pass
+
+
+def client(channel):
+    return proto.auth_pb2_grpc.AuthServiceStub(channel)`,
+        'grpc::AuthService/*',
+      ],
+      [
+        'a facade of the same name over the generated stub',
+        `import grpc
+import auth_pb2_grpc
+
+
+class AuthServiceStub:
+    def __init__(self, channel):
+        self._inner = auth_pb2_grpc.AuthServiceStub(channel)`,
+        'grpc::AuthService/*',
+      ],
+      [
+        'a subclass that keeps the generated name',
+        `import grpc
+from proto import users_pb2_grpc
+
+
+class UserServiceStub(users_pb2_grpc.UserServiceStub):
+    pass
+
+
+def connect(target):
+    return UserServiceStub(grpc.insecure_channel(target))`,
+        'grpc::UserService/*',
+      ],
+    ])('test_extract_python_stub_returns_consumer with %s', async (_form, source, contractId) => {
+      writeFile('app/client.py', source);
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual([contractId]);
     });
   });
 
@@ -572,6 +927,37 @@ export const authClient = new authProto.auth.v1.AuthService(
 
       expect(consumers).toHaveLength(1);
       expect(consumers[0].contractId).toBe('grpc::auth.v1.AuthService/*');
+    });
+
+    it('test_extract_ts_qualified_ctor_without_loadPackageDefinition_is_ignored', async () => {
+      // Regression: an unrelated `obj.method(...)` member call must not trip the
+      // loadPackageDefinition gate. With no loadPackageDefinition call present, a
+      // qualified `new pkg...Service(...)` constructor must NOT become a consumer.
+      // Pre-fix, the gate's shared-capture `function: [...]` alternation matched
+      // every member call, so this spuriously emitted an AuthService consumer.
+      writeFile(
+        'proto/auth.proto',
+        `syntax = "proto3";
+package auth.v1;
+service AuthService {
+  rpc Login (LoginRequest) returns (LoginResponse);
+}`,
+      );
+      writeFile(
+        'src/auth.client.ts',
+        `import * as grpc from '@grpc/grpc-js';
+
+logger.info('starting up');
+export const authClient = new authProto.auth.v1.AuthService(
+  'localhost:50051',
+  grpc.credentials.createInsecure(),
+);`,
+      );
+
+      const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers).toHaveLength(0);
     });
 
     it('test_extract_ts_duplicate_consumer_patterns_in_one_file_dedupes_deterministically', async () => {
@@ -799,6 +1185,7 @@ service Foo { rpc Bar (Req) returns (Res); }`;
 describe('resolveProtoConflict', () => {
   const makeInfo = (pkg: string, protoPath: string): ProtoServiceInfo => ({
     package: pkg,
+    javaPackage: '',
     serviceName: 'Svc',
     methods: ['Do'],
     protoPath,
@@ -1028,30 +1415,6 @@ describe('proto-aware source scanners', () => {
     expect(goConsumer).toBeDefined();
     expect(goConsumer!.contractId).toBe('grpc::com.example.UserService/*');
     expect(goConsumer!.confidence).toBe(0.75);
-  });
-
-  it('test_java_provider_with_proto_uses_canonical_service_id', async () => {
-    await fsp.mkdir(path.join(tmpDir, 'proto'), { recursive: true });
-    await fsp.writeFile(
-      path.join(tmpDir, 'proto', 'user.proto'),
-      'package com.example;\nservice UserService { rpc GetUser (R) returns (R); }',
-    );
-    await fsp.mkdir(path.join(tmpDir, 'src', 'main', 'java'), { recursive: true });
-    await fsp.writeFile(
-      path.join(tmpDir, 'src', 'main', 'java', 'UserGrpcService.java'),
-      `@GrpcService
-public class UserGrpcService extends UserServiceGrpc.UserServiceImplBase {
-    @Override
-    public void getUser(GetUserRequest req, StreamObserver<GetUserResponse> obs) {}
-}`,
-    );
-
-    const contracts = await extractor.extract(null, tmpDir, makeRepo(tmpDir));
-
-    const javaProvider = contracts.find((c) => c.meta.source === 'java_grpc_service');
-    expect(javaProvider).toBeDefined();
-    expect(javaProvider!.contractId).toBe('grpc::com.example.UserService/*');
-    expect(javaProvider!.confidence).toBe(0.8);
   });
 
   it('test_python_consumer_with_proto_uses_canonical_service_id', async () => {

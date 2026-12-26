@@ -93,6 +93,18 @@ describe('parsing', () => {
       });
     });
 
+    describe('java', () => {
+      it.each(['method_declaration', 'constructor_declaration'])(
+        'preserves the %s text fallback',
+        (type) => {
+          const name = mockNode('identifier', 'C');
+          mockNode(type, '  public C() {}', undefined, [name]);
+          expect(isNodeExported(name, 'C', 'java')).toBe(true);
+          expect(isNodeExported(name, 'C', 'java')).toBe(true);
+        },
+      );
+    });
+
     // Go
     describe('go', () => {
       it('uppercase first letter is exported', () => {
@@ -697,8 +709,12 @@ describe('parsing', () => {
       it('record_struct with public modifier is exported', () => {
         const modifier = mockNode('modifier', 'public');
         const nameNode = mockNode('identifier', 'Coord');
+        // tree-sitter-c-sharp emits `record_declaration` for `record`, `record
+        // struct`, and `record class` alike (verified via real parse, #1920) —
+        // there is no separate `record_struct_declaration` node type, so the
+        // export check sees a `record_declaration`.
         const recStruct = mockNode(
-          'record_struct_declaration',
+          'record_declaration',
           'public record struct Coord {}',
           undefined,
           [modifier, nameNode],
@@ -709,8 +725,10 @@ describe('parsing', () => {
       it('record_class with public modifier is exported', () => {
         const modifier = mockNode('modifier', 'public');
         const nameNode = mockNode('identifier', 'UserRecord');
+        // `record class` also parses to `record_declaration` (see note above);
+        // there is no `record_class_declaration` node in tree-sitter-c-sharp.
         const recClass = mockNode(
-          'record_class_declaration',
+          'record_declaration',
           'public record class UserRecord {}',
           undefined,
           [modifier, nameNode],
@@ -872,10 +890,11 @@ describe('parsing', () => {
       'simple.swift',
       'simple.php',
       'simple.rs',
-      'simple.java',
       'simple.c',
       'simple.cpp',
       'simple.cs',
+      'simple.zig',
+      'simple.r',
     ];
 
     for (const fixture of fixtures) {

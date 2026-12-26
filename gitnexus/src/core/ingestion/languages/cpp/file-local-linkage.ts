@@ -1,4 +1,5 @@
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import { perFileSet } from '../../utils/per-file-set.js';
 import { isCppInlineNamespaceScope } from './inline-namespaces.js';
 
 /**
@@ -95,6 +96,47 @@ export function isCppAnonymousNamespaceScope(scopeId: ScopeId): boolean {
   return anonymousNamespaceScopeIds.has(scopeId);
 }
 
+/**
+ * Plain-data, JSON-serializable snapshot of the per-file capture-time
+ * file-local-linkage state. Carried on `ParsedFile.captureSideChannel` across
+ * the worker→main boundary (#1983). The derived sets (`nonGloballyVisibleNodeIds`,
+ * `anonymousNamespaceScopeIds`) are recomputed by `populateCppNonGloballyVisible`
+ * / `populateCppAnonymousNamespaceScopes` during `populateOwners`, so only the
+ * two capture-time maps cross the boundary.
+ */
+export interface CppFileLocalSideChannel {
+  /** File-local symbol names (static / anonymous-namespace) in this file. */
+  readonly fileLocalNames: readonly string[];
+  /** Anonymous-namespace source-range keys recorded for this file. */
+  readonly anonymousNamespaceRanges: readonly string[];
+}
+
+/** Snapshot this file's file-local-linkage capture state for the side-channel. */
+export function collectCppFileLocalSideChannel(filePath: string): CppFileLocalSideChannel {
+  const names = fileLocalNames.get(filePath);
+  const anon = anonymousNamespaceRangesByFile.get(filePath);
+  return {
+    fileLocalNames: names === undefined ? [] : [...names],
+    anonymousNamespaceRanges: anon === undefined ? [] : [...anon],
+  };
+}
+
+/** Restore this file's file-local-linkage capture state from the side-channel. */
+export function applyCppFileLocalSideChannel(
+  filePath: string,
+  data: CppFileLocalSideChannel,
+): void {
+  for (const name of data.fileLocalNames) markFileLocal(filePath, name);
+  if (data.anonymousNamespaceRanges.length > 0) {
+    let set = anonymousNamespaceRangesByFile.get(filePath);
+    if (set === undefined) {
+      set = new Set();
+      anonymousNamespaceRangesByFile.set(filePath, set);
+    }
+    for (const r of data.anonymousNamespaceRanges) set.add(r);
+  }
+}
+
 /** Clear tracked file-local names (call at start of each resolution pass). */
 export function clearFileLocalNames(): void {
   fileLocalNames.clear();
@@ -130,7 +172,7 @@ export function populateCppAnonymousNamespaceScopes(parsed: {
  * scope is reflected before any cross-file resolution pass consults the
  * set.
  *
- * A def is "not globally visible" when its nearest structurally enclosing
+ * A def is "not globally visible" when its nearest lexical binding
  * scope is a `Namespace` or `Class` — those require qualification
  * (`ns::name`, `Class::method`) for cross-file unqualified lookup.
  * Module-scoped defs remain globally visible.
@@ -141,6 +183,10 @@ export function populateCppNonGloballyVisible(parsed: {
     readonly id: ScopeId;
     readonly kind: string;
     readonly ownedDefs: readonly { readonly nodeId: string }[];
+    readonly bindings?: ReadonlyMap<
+      string,
+      readonly { readonly def: { readonly nodeId: string } }[]
+    >;
   }[];
 }): void {
   let set = nonGloballyVisibleNodeIds.get(parsed.filePath);
@@ -162,8 +208,15 @@ export function populateCppNonGloballyVisible(parsed: {
     // unqualified lookup that does not go through #include, so dropping
     // the structural visibility exclusion here is safe.
     if (scope.kind === 'Namespace' && anonymousNamespaceScopeIds.has(scope.id)) continue;
-    for (const def of scope.ownedDefs) {
-      set.add(def.nodeId);
+    // Scope-creating definitions own themselves structurally. Their lexical
+    // binding is what distinguishes a namespace function from a file function.
+    if (scope.bindings !== undefined) {
+      for (const bindings of scope.bindings.values()) {
+        for (const binding of bindings) set.add(binding.def.nodeId);
+      }
+    } else {
+      // Compatibility for manually constructed records without binding facts.
+      for (const def of scope.ownedDefs) set.add(def.nodeId);
     }
   }
 }
@@ -184,8 +237,7 @@ export function isCppDefGloballyVisible(filePath: string, nodeId: string): boole
 }
 
 /**
- * Return the names visible through a C++ wildcard import (`#include` or
- * `using namespace`).
+ * Return the names visible through a C++ header include.
  *
  * ## Contract
  *
@@ -205,10 +257,9 @@ export function isCppDefGloballyVisible(filePath: string, nodeId: string): boole
  * only dot-qualifies `qualifiedName` for `Class` scopes. Namespace-nested
  * defs (`namespace ns { void foo(); }`) arrive in `localDefs` with
  * `qualifiedName === 'foo'` and `ownerId === undefined`, indistinguishable
- * from a top-level free function. The structural truth lives in
- * `Scope.ownedDefs`: each scope lists what it structurally owns; the
- * Module scope owns only top-level symbols. We look the def up by
- * `nodeId` against the scope tree to identify its owning kind.
+ * from a top-level free function. `Scope.bindings` records lexical ownership;
+ * a function's own body scope structurally owns its definition. Prefer the
+ * binding owner and retain ownedDefs for older records without binding facts.
  *
  * ## `localDefs` consumer survey (recorded for future maintainers)
  *
@@ -235,21 +286,48 @@ export function isCppDefGloballyVisible(filePath: string, nodeId: string): boole
  * does, mirror this filter or harden registration so class/namespace
  * members never enter `localDefs` unqualified.
  */
+/**
+ * Per-pass memo: `moduleScope` → owning `ParsedFile`, keyed on the
+ * `parsedFiles` array identity. The shared finalize Phase-4 loop calls
+ * `expandsWildcardTo` (→ this) ONCE PER RESOLVED `#include` edge with the same
+ * `parsedFiles` reference; the old `parsedFiles.find(...)` was therefore O(F)
+ * per edge → O(R·F) overall (at kernel scale the ~25–30k `.h` headers are
+ * classified C++, so this fires hard — the C twin in `c/static-linkage.ts`).
+ * Building the lookup once collapses it to O(R+F). `perFileSet` keys on the
+ * array identity so it is reclaimed with the pass (no cross-pass staleness;
+ * mirrors {@link clearFileLocalNames}).
+ */
+const moduleScopeIndex = perFileSet(
+  (parsedFiles: readonly ParsedFile[]): Map<ScopeId, ParsedFile> => {
+    const index = new Map<ScopeId, ParsedFile>();
+    // First-wins to preserve `Array.find` semantics (returns the first match).
+    for (const p of parsedFiles) {
+      if (!index.has(p.moduleScope)) index.set(p.moduleScope, p);
+    }
+    return index;
+  },
+);
+
 export function expandCppWildcardNames(
   targetModuleScope: ScopeId,
   parsedFiles: readonly ParsedFile[],
 ): readonly string[] {
-  const target = parsedFiles.find((p) => p.moduleScope === targetModuleScope);
+  const target = moduleScopeIndex(parsedFiles).get(targetModuleScope);
   if (target === undefined) return [];
 
-  // Build nodeId → owning Scope map from the structural scope tree.
-  // `Scope.ownedDefs` is the canonical source of structural ownership;
-  // `localDefs` is its flattened union, which is why the original code
-  // leaked: walking only `localDefs` discards the owning-scope context.
+  // Build nodeId → owning Scope, retaining structural facts as a fallback
+  // before lexical binding ownership refines the definition's visibility.
   const ownerScopeByNodeId = new Map<string, Scope>();
   for (const scope of target.scopes) {
     for (const ownedDef of scope.ownedDefs) {
       ownerScopeByNodeId.set(ownedDef.nodeId, scope);
+    }
+  }
+  // Prefer lexical ownership over a definition's own body scope. A function
+  // inside a namespace has an owning Function scope and a Namespace binding.
+  for (const scope of target.scopes) {
+    for (const bindings of scope.bindings?.values() ?? []) {
+      for (const binding of bindings) ownerScopeByNodeId.set(binding.def.nodeId, scope);
     }
   }
 

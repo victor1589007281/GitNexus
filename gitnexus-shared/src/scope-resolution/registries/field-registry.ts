@@ -17,7 +17,10 @@ import { lookupCore, type CoreLookupParams } from './lookup-core.js';
 import type { OwnerScopedContributor, RegistryContext } from './context.js';
 import { FIELD_KINDS } from './context.js';
 
-export interface FieldLookupOptions {
+export interface FieldLookupOptions extends Pick<
+  CoreLookupParams,
+  'lookupPosition' | 'lookupPurpose'
+> {
   readonly explicitReceiver?: { readonly name: string };
   readonly ownerScopedContributor?: OwnerScopedContributor;
 }
@@ -27,22 +30,11 @@ export interface FieldRegistry {
 }
 
 export function buildFieldRegistry(ctx: RegistryContext): FieldRegistry {
-  const defaultParams: CoreLookupParams = {
-    acceptedKinds: FIELD_KINDS,
-    useReceiverTypeBinding: true,
-    ownerScopedContributor: null,
-  };
-
   return {
     lookup(name: string, scope: ScopeId, options: FieldLookupOptions = {}) {
-      const hasOptions =
-        options.explicitReceiver !== undefined || options.ownerScopedContributor !== undefined;
-
-      if (!hasOptions) {
-        return lookupCore(name, scope, defaultParams, ctx);
-      }
-
       const params: CoreLookupParams = {
+        lookupPosition: options.lookupPosition,
+        lookupPurpose: options.lookupPurpose,
         acceptedKinds: FIELD_KINDS,
         useReceiverTypeBinding: true,
         ownerScopedContributor: options.ownerScopedContributor ?? null,

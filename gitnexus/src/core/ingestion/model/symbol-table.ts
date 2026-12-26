@@ -27,7 +27,7 @@
  *          ↑
  *     model/semantic-model.ts           — orchestrator, wraps add()
  *          ↑
- *     model/resolve.ts, call-processor.ts, resolution-context.ts, ...
+ *     model/resolve.ts, call-processor.ts, ...
  *
  * No arrow ever points downward from this file. If you are tempted to
  * import from `./model/` here, you are going the wrong way — move the
@@ -56,6 +56,8 @@ import type { NodeLabel, ParameterTypeClass, SymbolDefinition } from 'gitnexus-s
  */
 export const CLASS_TYPES_TUPLE = [
   'Class',
+  'Protocol',
+  'Category',
   'Struct',
   'Interface',
   'Enum',
@@ -69,9 +71,8 @@ export const CLASS_TYPES: ReadonlySet<NodeLabel> = new Set(CLASS_TYPES_TUPLE);
 
 /** Free-callable labels — single source of truth for "callables that have
  *  NO owner scope". Methods and constructors are owner-scoped and live in
- *  `MethodRegistry` — Tier 3 reaches them via
- *  `model.methods.lookupMethodByName`. See `resolution-context.ts` Tier 3
- *  for how both indexes are consulted together.
+ *  `MethodRegistry`, reached via `model.methods.lookupMethodByName`. Global
+ *  by-name resolution consults both indexes (see `model/index.ts`).
  *
  *  Exported as a `readonly` tuple so that `typeof FREE_CALLABLE_TUPLE[number]`
  *  yields a precise literal union (`FreeCallableLabel`). `registration-table.ts`
@@ -115,7 +116,7 @@ export const CALL_TARGET_TYPES: ReadonlySet<NodeLabel> = new Set<NodeLabel>([
 
 // `SymbolDefinition` moved to `gitnexus-shared` as part of RFC #909 Ring 1
 // (see #910). It is imported at the top of this file from `gitnexus-shared`
-// and re-used unchanged throughout. Consumers should import
+// and reused as the canonical symbol contract. Consumers should import
 // `SymbolDefinition` directly from `gitnexus-shared`, not via this file.
 
 /**
@@ -132,6 +133,7 @@ export interface AddMetadata {
   templateArguments?: string[];
   ownerId?: string;
   qualifiedName?: string;
+  isDeleted?: boolean;
 }
 
 /**
@@ -233,20 +235,13 @@ export interface SymbolTableWriter extends SymbolTableReader {
  * reference so `cascadeClear` can reach `clear()`. Every other consumer
  * receives the narrower `SymbolTableWriter` facade on `model.symbols`.
  */
-export interface InternalSymbolTable extends SymbolTableWriter {
+interface InternalSymbolTable extends SymbolTableWriter {
   /**
    * Cleanup memory. Clears only the file and callable indexes owned here —
    * owner-scoped registries are cleared by their respective owners via
    * `model.clear()`.
    */
   clear: () => void;
-  /** Serialize the internal indexes to plain JSON-safe arrays. */
-  snapshot(): {
-    fileIndex: [string, [string, SymbolDefinition[]][]][];
-    callableByName: [string, SymbolDefinition[]][];
-  };
-  /** Restore internal indexes from a {@link snapshot} result. */
-  restore(data: ReturnType<InternalSymbolTable['snapshot']>): void;
 }
 
 export const createSymbolTable = (): InternalSymbolTable => {
@@ -293,6 +288,7 @@ export const createSymbolTable = (): InternalSymbolTable => {
         ? { templateArguments: metadata.templateArguments }
         : {}),
       ...(metadata?.ownerId !== undefined ? { ownerId: metadata.ownerId } : {}),
+      ...(metadata?.isDeleted === true ? { isDeleted: true } : {}),
     };
 
     // A. File Index — unconditional.
@@ -365,24 +361,6 @@ export const createSymbolTable = (): InternalSymbolTable => {
     callableByName.clear();
   };
 
-  const snapshot = () => ({
-    fileIndex: [...fileIndex.entries()].map(
-      ([fp, map]) => [fp, [...map.entries()]] as [string, [string, SymbolDefinition[]][]],
-    ),
-    callableByName: [...callableByName.entries()],
-  });
-
-  const restore = (data: ReturnType<typeof snapshot>) => {
-    fileIndex.clear();
-    callableByName.clear();
-    for (const [fp, entries] of data.fileIndex) {
-      fileIndex.set(fp, new Map(entries));
-    }
-    for (const [name, defs] of data.callableByName) {
-      callableByName.set(name, defs);
-    }
-  };
-
   return {
     add,
     lookupExact,
@@ -392,7 +370,5 @@ export const createSymbolTable = (): InternalSymbolTable => {
     getFiles,
     getStats,
     clear,
-    snapshot,
-    restore,
   };
 };

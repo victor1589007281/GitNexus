@@ -2,34 +2,37 @@ name: E2E Tests
 
 on:
   workflow_call:
+    inputs:
+      run-browser:
+        type: boolean
+        required: true
 
 permissions:
   contents: read
 
 jobs:
   check-changes:
+    # Report why the Chromium job is running.
+    if: inputs.run-browser
     name: Check web module changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      web_changed: ${{ steps.filter.outputs.web }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v3
-        id: filter
-        with:
-          filters: |
-            web:
-              - 'gitnexus-web/**'
+      - name: Report browser selection
+        env:
+          RUN_BROWSER: ${{ inputs.run-browser }}
+        run: echo "Run Chromium tests = $RUN_BROWSER"
 
   e2e:
     name: e2e (chromium)
     needs: check-changes
-    if: needs.check-changes.result == 'success' && needs.check-changes.outputs.web_changed == 'true'
+    if: inputs.run-browser
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Configure e2e GitNexus home
         run: echo "GITNEXUS_HOME=${RUNNER_TEMP}/gitnexus-home" >> "$GITHUB_ENV"
@@ -85,7 +88,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-results
           path: |

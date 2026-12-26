@@ -34,6 +34,7 @@
 
 import { logger } from '../logger.js';
 import { tryFlushWAL } from './lbug-adapter.js';
+import { markWalDriverActive } from './wal-driver-state.js';
 import { isLbugCheckpointIoError } from './lbug-config.js';
 
 /**
@@ -55,6 +56,25 @@ const BASE_DELAYS_MS: readonly number[] = [50, 200, 500];
 const JITTER_MAX_MS = 50;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Point-in-time view of the manual checkpoints this process has run. */
+export interface CheckpointActivity {
+  /** CHECKPOINTs that actually ran (`tryFlushWAL` resolved true); a no-connection no-op is not counted. */
+  readonly completed: number;
+  /** `Date.now()` when the latest one completed; `null` if none has. */
+  readonly lastCompletedAt: number | null;
+  /** Checkpoints currently running, retry back-off included. */
+  readonly inFlight: number;
+}
+
+// One record for every manual CHECKPOINT: `runCheckpointWithRetry` serves both
+// the periodic tick and `checkpointOnce` (the staged window-start CHECKPOINT
+// ahead of each embedding batch), so a failure report (#3530) can tell "pages
+// were still pending" from "GitNexus's own checkpoint just ran".
+const activity = { completed: 0, lastCompletedAt: null as number | null, inFlight: 0 };
+
+/** Snapshot of {@link CheckpointActivity}; a copy, so it never changes after the read. */
+export const readCheckpointActivity = (): CheckpointActivity => ({ ...activity });
 
 /**
  * Run a single CHECKPOINT with bounded retry on
@@ -87,37 +107,49 @@ export const runCheckpointWithRetry = async (
   const checkpointImpl = options.checkpointFn ?? tryFlushWAL;
   const randomImpl = options.randomFn ?? Math.random;
 
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= CHECKPOINT_RETRY_ATTEMPTS; attempt++) {
-    try {
-      const flushed = await checkpointImpl();
-      return { attempts: attempt, flushed };
-    } catch (err) {
-      lastError = err;
-      if (!isLbugCheckpointIoError(err)) {
-        // Non-checkpoint error — propagate immediately. Examples:
-        // WAL corruption, missing connection, query syntax failure.
-        // Retrying these would only mask the real signal.
-        throw err;
+  activity.inFlight++;
+  try {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= CHECKPOINT_RETRY_ATTEMPTS; attempt++) {
+      try {
+        const flushed = await checkpointImpl();
+        if (flushed) {
+          activity.completed++;
+          activity.lastCompletedAt = Date.now();
+        }
+        return { attempts: attempt, flushed };
+      } catch (err) {
+        lastError = err;
+        if (!isLbugCheckpointIoError(err)) {
+          // Non-checkpoint error — propagate immediately. Examples:
+          // WAL corruption, missing connection, query syntax failure.
+          // Retrying these would only mask the real signal.
+          throw err;
+        }
+        if (attempt === CHECKPOINT_RETRY_ATTEMPTS) break;
+        const base = BASE_DELAYS_MS[Math.min(attempt - 1, BASE_DELAYS_MS.length - 1)] ?? 500;
+        // randomImpl defaults to Math.random — non-cryptographic by design; jitter only avoids
+        // synchronized retries between concurrent analyzers.
+        const delayMs = base + Math.floor(randomImpl() * JITTER_MAX_MS);
+        logger.debug(
+          { attempt, totalAttempts: CHECKPOINT_RETRY_ATTEMPTS, delayMs },
+          'GitNexus: WAL checkpoint IO error — retrying',
+        );
+        await sleepImpl(delayMs);
       }
-      if (attempt === CHECKPOINT_RETRY_ATTEMPTS) break;
-      const base = BASE_DELAYS_MS[Math.min(attempt - 1, BASE_DELAYS_MS.length - 1)] ?? 500;
-      // randomImpl defaults to Math.random — non-cryptographic by design; jitter only avoids
-      // synchronized retries between concurrent analyzers.
-      const delayMs = base + Math.floor(randomImpl() * JITTER_MAX_MS);
-      logger.debug(
-        { attempt, totalAttempts: CHECKPOINT_RETRY_ATTEMPTS, delayMs },
-        'GitNexus: WAL checkpoint IO error — retrying',
-      );
-      await sleepImpl(delayMs);
     }
-  }
 
-  logger.warn(
-    { attempts: CHECKPOINT_RETRY_ATTEMPTS },
-    'GitNexus: manual WAL checkpoint exhausted retry budget — surfacing IO error to caller',
-  );
-  throw lastError;
+    logger.warn(
+      { attempts: CHECKPOINT_RETRY_ATTEMPTS },
+      'GitNexus: manual WAL checkpoint exhausted retry budget — surfacing IO error to caller',
+    );
+    // The held-open cause (#2599) is named at the CLI layer (analyze.ts) where the
+    // --wal-checkpoint-threshold recovery hint already renders, so the original IO
+    // error is preserved intact for that classifier rather than re-wrapped here.
+    throw lastError;
+  } finally {
+    activity.inFlight--;
+  }
 };
 
 /**
@@ -126,11 +158,15 @@ export const runCheckpointWithRetry = async (
  *
  * Honors the `GITNEXUS_WAL_MANUAL_CHECKPOINT=0` opt-out so operators can
  * disable the manual path if it ever interacts badly with a future
- * Ladybug release.
+ * Ladybug release. Returns true only when a CHECKPOINT actually flushed
+ * (`tryFlushWAL` → true). Opt-out and a no-op flush (no open connection)
+ * both return false so an FTS park warrant cannot treat a skipped
+ * checkpoint as success.
  */
-export const checkpointOnce = async (): Promise<void> => {
-  if (!isManualCheckpointEnabled()) return;
-  await runCheckpointWithRetry();
+export const checkpointOnce = async (): Promise<boolean> => {
+  if (!isManualCheckpointEnabled()) return false;
+  const { flushed } = await runCheckpointWithRetry();
+  return flushed;
 };
 
 /** Default cadence (ms) for the periodic driver. */
@@ -162,8 +198,20 @@ export const startWalCheckpointDriver = (
   let stopped = false;
   let inflight: Promise<void> | null = null;
 
+  // Arm the streamQuery guard: while this driver runs, an unlocked streamQuery on
+  // the singleton connection could race a CHECKPOINT (#2264). Cleared in stop().
+  markWalDriverActive(true);
+
   const tick = async (): Promise<void> => {
-    if (stopped || inflight) return;
+    if (stopped) return;
+    // Reentrancy guard: setInterval keeps firing on its fixed cadence even when
+    // the previous checkpoint has not settled (a CHECKPOINT can outlast the
+    // period during a large `--pdg` writeback). Without this, each overdue tick
+    // would queue another CHECKPOINT — they now serialize on the connection lock
+    // (lbug-adapter `withConnLock`), but letting them pile up is still pointless
+    // work and widens the window for a backlog at stop(). Skip while one is in
+    // flight; the next tick covers any WAL accumulated in the meantime.
+    if (inflight) return;
     inflight = runCheckpointWithRetry()
       .then(() => undefined)
       .catch((err) => {
@@ -210,6 +258,9 @@ export const startWalCheckpointDriver = (
           /* swallowed in tick() — surface path is the surrounding write */
         }
       }
+      // Disarm AFTER the in-flight CHECKPOINT drains — clearing it earlier would
+      // briefly let a streamQuery race the still-finishing CHECKPOINT (#2264).
+      markWalDriverActive(false);
     },
   };
 };

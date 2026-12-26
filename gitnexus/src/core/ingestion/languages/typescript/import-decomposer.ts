@@ -29,7 +29,30 @@
  * Type-only constructs (`import type { X }`, `import { type X }`,
  * `export type { X }`) emit the same kinds as runtime forms — at the
  * TypeScript scope-resolution layer, types and values share the same
- * lookup; runtime-emission is a downstream concern.
+ * lookup, so the KIND is unchanged. They additionally carry an
+ * `@import.type-only` marker, because `tsc` deletes them: no `require` /
+ * `import` for the source module survives in the emitted JavaScript, so
+ * the pair cannot force a module-initialization order. `check --cycles`
+ * is the consumer — see `graph-bridge/imports-to-edges.ts`.
+ *
+ * Both spellings put the `type` keyword in a different place, so both are
+ * read (see `hasTypeKeyword`):
+ *
+ *   import type { X, Y } from './m'   — anonymous `type` token on the
+ *                                       `import_statement`, covering EVERY
+ *                                       specifier it decomposes to
+ *   import { type X, Y } from './m'   — anonymous `type` token on the
+ *                                       `import_specifier`, covering only X
+ *
+ * The marker is therefore per-specifier, which is what makes the mixed
+ * statement come out right: `X` is erased, `Y` is not, and the pair
+ * `./m` is a real initialization dependency because of `Y`. Emission
+ * dedupes per `(sourceFile, targetFile)` and lets any non-erased edge win,
+ * so a statement counts as type-only exactly when every specifier it
+ * decomposes to is — without this file having to aggregate anything.
+ *
+ * Type-only stars retain the erasure fact through the grammar's exact
+ * recovery shape for the keyword.
  *
  * Side-effect imports (`import './polyfill'`) produce a single match
  * with `kind: 'side-effect'`. The shared finalize algorithm resolves
@@ -45,6 +68,12 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+
+import type { EsmExportEvidence } from '../../ts-js-export-marker.js';
+import {
+  canonicalModuleExportName,
+  decodeIdentifierEscapes,
+} from '../../utils/ecmascript-literals.js';
 
 type ImportKind =
   | 'default'
@@ -73,6 +102,83 @@ interface ImportSpec {
   /** Set on `dynamic` kind imports when the argument is a string literal —
    *  enables `interpretTsImport` to emit `dynamic-resolved`. */
   readonly literalSource?: boolean;
+  /** This specifier is erased by `tsc` (`import type` / `{ type X }`) —
+   *  enables `interpretTsImport` to set `ParsedImport.typeOnly`. */
+  readonly typeOnly?: boolean;
+}
+
+/**
+ * Cheap prefilter for {@link hasTypeKeyword}.
+ *
+ * The keyword's text is exactly `type`, and every specifier lies inside its
+ * statement's text, so a statement whose text holds no `type` substring
+ * anywhere cannot carry the token at either level. Sound in one direction only,
+ * which is the direction that matters: it can admit a statement that turns out
+ * to have no keyword (`import { getType }`), never reject one that has it.
+ *
+ * Worth the extra test because the two are not the same order of cost.
+ * `node.text` is one slice; {@link hasTypeKeyword} crosses the N-API boundary
+ * and allocates a node wrapper once per direct child, and it runs per statement
+ * AND per specifier — so a statement of N specifiers pays N+1 walks.
+ *
+ * It pays most where there is nothing to find, and that case is not rare:
+ * `javascript/captures.ts` shares this decomposer, JavaScript has no
+ * `import type` at all, and no `.js` import can contain the token — so every
+ * JavaScript file was paying the full walk, never early-exiting, for an answer
+ * that is structurally always `false`.
+ */
+function mayHaveTypeKeyword(stmtNode: SyntaxNode): boolean {
+  return stmtNode.text.includes('type');
+}
+
+/**
+ * Does this node carry the `type` keyword that erases the import?
+ *
+ * The keyword is an ANONYMOUS token, so `findChild` (named children only)
+ * cannot see it and the direct child list has to be walked. Two nodes are
+ * ever asked:
+ *
+ *   - `import_statement` / `export_statement` — `import type { X } from './m'`
+ *   - `import_specifier` / `export_specifier` — `import { type X } from './m'`
+ *
+ * Only DIRECT children are considered. A nested `type` token means something
+ * else entirely — `export type Foo = Bar` puts one inside the child
+ * `type_alias_declaration` — and a subtree scan would read those as erasure.
+ * No NAMED node in this grammar is called `type`, so matching the type name
+ * alone identifies the keyword without asking about `isNamed`, whose spelling
+ * differs between tree-sitter bindings.
+ *
+ * `field-extractors/configs/helpers.ts`'s `hasKeyword` walks the same direct
+ * children and must NOT be reused here, for a sharper reason than the walk: it
+ * matches on `child.text.trim()`, not on the node type. `import type from './m'`
+ * is a DEFAULT import binding the name `type`, and its `import_clause`'s whole
+ * text is `type` — so `hasKeyword` reports erasure for an import that really
+ * runs, and the pair would be dropped from cycle reporting. Matching the token's
+ * TYPE is what separates the keyword from an identifier that happens to spell
+ * it.
+ */
+function hasTypeKeyword(node: SyntaxNode): boolean {
+  for (let i = 0; i < node.childCount; i++) {
+    if (node.child(i)?.type === 'type') return true;
+  }
+  return false;
+}
+
+/** Recognize only the grammar's isolated error node for a type-only star. */
+function isRecoveredTypeOnlyStar(node: SyntaxNode): boolean {
+  const parts = node.children.filter((child) => child.type !== 'comment');
+  const [keyword, type, star, from, source, terminator] = parts;
+  return (
+    keyword?.type === 'export' &&
+    type?.type === 'ERROR' &&
+    type.text === 'type' &&
+    (star?.type === '*' || star?.type === 'namespace_export') &&
+    !star.hasError &&
+    from?.type === 'from' &&
+    source?.type === 'string' &&
+    !source.hasError &&
+    (parts.length === 5 || (parts.length === 6 && terminator?.type === ';'))
+  );
 }
 
 /**
@@ -82,11 +188,50 @@ interface ImportSpec {
  *   - `export_statement` (w/ source) : re-exports
  *   - `call_expression` (import fn)  : dynamic `import()`
  */
-export function splitImportStatement(stmtNode: SyntaxNode): CaptureMatch[] {
-  if (stmtNode.type === 'import_statement') return splitImport(stmtNode);
+export function splitImportStatement(
+  stmtNode: SyntaxNode,
+  exportEvidence?: EsmExportEvidence,
+): CaptureMatch[] {
+  if (stmtNode.type === 'import_statement') {
+    const matches = splitImport(stmtNode);
+    if (exportEvidence?.localSpecifiers && stmtNode.parent?.type === 'program') {
+      return matches.concat(forwardedImportMatches(matches, exportEvidence.localSpecifiers));
+    }
+    return matches;
+  }
   if (stmtNode.type === 'export_statement') return splitReexport(stmtNode);
   if (stmtNode.type === 'call_expression') return splitDynamicImport(stmtNode);
   return [];
+}
+
+/** A local export of an imported binding forwards the original module entry. */
+function forwardedImportMatches(
+  imports: readonly CaptureMatch[],
+  specifiers: NonNullable<EsmExportEvidence['localSpecifiers']>,
+): CaptureMatch[] {
+  const forwarded: CaptureMatch[] = [];
+  for (const match of imports) {
+    const kind = match['@import.kind'].text;
+    if (kind === 'side-effect') continue;
+    const name = match['@import.name'].text;
+    const local = match['@import.alias']?.text ?? name;
+    const aliases = specifiers.get(decodeIdentifierEscapes(local));
+    for (const { publicName, typeOnly } of aliases ?? []) {
+      const namespace = kind === 'namespace';
+      forwarded.push(
+        buildImportMatch(publicName, {
+          kind: namespace ? 'reexport-namespace' : 'reexport-alias',
+          source: match['@import.source'].text,
+          name,
+          alias: publicName.text,
+          atNode: publicName,
+          typeOnly: typeOnly || match['@import.type-only'] !== undefined,
+        }),
+      );
+      if (namespace) forwarded.push(buildNamespaceDeclarationMatch(publicName, publicName));
+    }
+  }
+  return forwarded;
 }
 
 // ─── static imports ─────────────────────────────────────────────────────
@@ -117,6 +262,13 @@ function splitImport(stmtNode: SyntaxNode): CaptureMatch[] {
     ];
   }
 
+  // `import type ...` erases every specifier in the statement. `import
+  // { type X, Y }` erases only the marked ones, which is read per specifier
+  // in `decomposeNamedSpecifier`. Default and namespace forms have no
+  // per-specifier spelling, so the statement keyword is all there is.
+  const mayHaveType = mayHaveTypeKeyword(stmtNode);
+  const statementTypeOnly = mayHaveType && hasTypeKeyword(stmtNode);
+
   const out: CaptureMatch[] = [];
   // An import_clause can have any combination of:
   //   - leading identifier  (default import)
@@ -135,6 +287,7 @@ function splitImport(stmtNode: SyntaxNode): CaptureMatch[] {
           name: 'default',
           alias: child.text,
           atNode: child,
+          typeOnly: statementTypeOnly,
         }),
       );
       continue;
@@ -151,6 +304,7 @@ function splitImport(stmtNode: SyntaxNode): CaptureMatch[] {
             name: source,
             alias: aliasId.text,
             atNode: child,
+            typeOnly: statementTypeOnly,
           }),
         );
       }
@@ -161,14 +315,20 @@ function splitImport(stmtNode: SyntaxNode): CaptureMatch[] {
       for (let j = 0; j < child.namedChildCount; j++) {
         const spec = child.namedChild(j);
         if (spec === null || spec.type !== 'import_specifier') continue;
-        const decomposed = decomposeNamedSpecifier(spec, source, stmtNode);
+        const decomposed = decomposeNamedSpecifier(
+          spec,
+          source,
+          stmtNode,
+          statementTypeOnly,
+          mayHaveType,
+        );
         if (decomposed !== null) out.push(decomposed);
       }
       continue;
     }
-    // Other children (e.g. `type` keyword token for `import type { ... }`)
-    // are ignored — they carry no per-specifier info; we fold type-only
-    // semantics into the same emitted kinds.
+    // No other named children exist on an `import_clause`. The `type`
+    // keyword of `import type { ... }` is an ANONYMOUS token on the
+    // statement, not a clause child, and is read by `hasTypeKeyword` above.
   }
 
   return out;
@@ -179,16 +339,23 @@ function splitImport(stmtNode: SyntaxNode): CaptureMatch[] {
  *
  *   - `{ X }`            → named
  *   - `{ X as Y }`       → named-alias
- *   - `{ type X }`       → named (type-only; same shape)
- *   - `{ type X as Y }`  → named-alias (type-only)
+ *   - `{ type X }`       → named       (+ `@import.type-only`)
+ *   - `{ type X as Y }`  → named-alias (+ `@import.type-only`)
+ *
+ * `statementTypeOnly` is the `import type { … }` form, which erases this
+ * specifier regardless of what the specifier itself spells; the two are
+ * ORed rather than one overriding the other, because `import type { type X }`
+ * is legal-ish input and both spellings mean the same erasure.
  */
 function decomposeNamedSpecifier(
   spec: SyntaxNode,
   source: string,
   stmtNode: SyntaxNode,
+  statementTypeOnly: boolean,
+  mayHaveType: boolean,
 ): CaptureMatch | null {
   // `import_specifier` layout:
-  //   name: identifier
+  //   name: identifier | string     (string requires a local alias)
   //   alias: identifier?            (only when `as` is present)
   //   plus an optional `type` keyword token in front (per-specifier type-only)
   //
@@ -197,8 +364,9 @@ function decomposeNamedSpecifier(
   // binding the alias as the imported name would invert the edge.
   const nameNode = spec.childForFieldName('name');
   const aliasNode = spec.childForFieldName('alias');
-  if (nameNode === null) return null;
+  if (nameNode === null || (nameNode.type === 'string' && aliasNode === null)) return null;
   const name = nameNode.text;
+  const typeOnly = statementTypeOnly || (mayHaveType && hasTypeKeyword(spec));
 
   if (aliasNode !== null && aliasNode.startIndex !== nameNode.startIndex) {
     return buildImportMatch(stmtNode, {
@@ -207,6 +375,7 @@ function decomposeNamedSpecifier(
       name,
       alias: aliasNode.text,
       atNode: spec,
+      typeOnly,
     });
   }
   return buildImportMatch(stmtNode, {
@@ -214,6 +383,7 @@ function decomposeNamedSpecifier(
     source,
     name,
     atNode: spec,
+    typeOnly,
   });
 }
 
@@ -234,49 +404,45 @@ function splitReexport(stmtNode: SyntaxNode): CaptureMatch[] {
   const source = extractSource(stmtNode);
   if (source === null) return [];
 
+  const mayHaveType = mayHaveTypeKeyword(stmtNode);
+  const statementTypeOnly =
+    mayHaveType && (hasTypeKeyword(stmtNode) || isRecoveredTypeOnlyStar(stmtNode));
+
   const exportClause = findChild(stmtNode, 'export_clause');
   if (exportClause !== null) {
-    const out: CaptureMatch[] = [];
-    for (let i = 0; i < exportClause.namedChildCount; i++) {
-      const spec = exportClause.namedChild(i);
-      if (spec === null || spec.type !== 'export_specifier') continue;
-      const decomposed = decomposeReexportSpecifier(spec, source, stmtNode);
-      if (decomposed !== null) out.push(decomposed);
-    }
-    return out;
+    return splitReexportClause(exportClause, stmtNode, source, statementTypeOnly, mayHaveType);
   }
 
-  // `export * as ns from './m'` — tree-sitter-typescript emits a
-  // `namespace_export` child whose identifier is the local re-export
-  // name. Two facts are emitted:
-  //
-  //   1. An `@import.statement` (kind `reexport-namespace`) so finalize
-  //      knows the barrel imports `./m` as `ns` (binds `ns` locally
-  //      inside the barrel for consumers like `barrel.ts` calling
-  //      `ns.X()`).
-  //   2. A synthetic `@declaration.namespace` so the central
-  //      scope-extractor adds a `Namespace` SymbolDefinition for `ns`
-  //      to the barrel's `localDefs`. Without this, downstream files
-  //      doing `import { ns } from './barrel'` cannot resolve `ns`:
-  //      `findExportByName` and the precomputed re-export closure only
-  //      consult `localDefs` / `reexport` / `wildcard` drafts, never
-  //      `namespace`-kind imports. The synthetic declaration fixes that
-  //      without growing the shared finalizer's surface.
+  // The published namespace names a module object without declaring a local.
   const namespaceExport = findChild(stmtNode, 'namespace_export');
   if (namespaceExport !== null) {
-    const aliasId = findChild(namespaceExport, 'identifier');
-    if (aliasId !== null) {
+    // JavaScript's grammar represents `default` as an anonymous token here.
+    const aliasId =
+      findChild(namespaceExport, 'identifier') ??
+      findChild(namespaceExport, 'string') ??
+      namespaceExport.children.find((child) => child.type === 'default');
+    if (aliasId === undefined || canonicalModuleExportName(aliasId.text) === null) {
       return [
         buildImportMatch(stmtNode, {
-          kind: 'reexport-namespace',
+          kind: 'side-effect',
           source,
-          name: source,
-          alias: aliasId.text,
+          name: '',
           atNode: namespaceExport,
+          typeOnly: statementTypeOnly,
         }),
-        buildNamespaceDeclarationMatch(namespaceExport, aliasId),
       ];
     }
+    return [
+      buildImportMatch(stmtNode, {
+        kind: 'reexport-namespace',
+        source,
+        name: source,
+        alias: aliasId.text,
+        atNode: namespaceExport,
+        typeOnly: statementTypeOnly,
+      }),
+      buildNamespaceDeclarationMatch(namespaceExport, aliasId),
+    ];
   }
 
   // `export * from './m'` — no clause, no namespace_export. The bare
@@ -288,19 +454,56 @@ function splitReexport(stmtNode: SyntaxNode): CaptureMatch[] {
       source,
       name: '*',
       atNode: stmtNode,
+      typeOnly: statementTypeOnly,
     }),
   ];
+}
+
+/** Mirror of {@link decomposeNamedSpecifier} for `export { … } from './m'`,
+ *  including the per-specifier `export { type X } from './m'` spelling. */
+function splitReexportClause(
+  exportClause: SyntaxNode,
+  stmtNode: SyntaxNode,
+  source: string,
+  statementTypeOnly: boolean,
+  mayHaveType: boolean,
+): CaptureMatch[] {
+  const out: CaptureMatch[] = [];
+  let emptyClause = !exportClause.hasError;
+  for (let i = 0; i < exportClause.namedChildCount; i++) {
+    const spec = exportClause.namedChild(i);
+    if (spec === null || spec.type === 'comment') continue;
+    emptyClause = false;
+    if (spec.type !== 'export_specifier') continue;
+    const decomposed = decomposeReexportSpecifier(
+      spec,
+      source,
+      stmtNode,
+      statementTypeOnly,
+      mayHaveType,
+    );
+    if (decomposed !== null) out.push(decomposed);
+  }
+  if (emptyClause && !statementTypeOnly) {
+    out.push(
+      buildImportMatch(stmtNode, { kind: 'side-effect', source, name: '', atNode: stmtNode }),
+    );
+  }
+  return out;
 }
 
 function decomposeReexportSpecifier(
   spec: SyntaxNode,
   source: string,
   stmtNode: SyntaxNode,
+  statementTypeOnly: boolean,
+  mayHaveType: boolean,
 ): CaptureMatch | null {
   const nameNode = spec.childForFieldName('name');
   const aliasNode = spec.childForFieldName('alias');
   if (nameNode === null) return null;
   const name = nameNode.text;
+  const typeOnly = statementTypeOnly || (mayHaveType && hasTypeKeyword(spec));
 
   if (aliasNode !== null && aliasNode.startIndex !== nameNode.startIndex) {
     return buildImportMatch(stmtNode, {
@@ -309,6 +512,7 @@ function decomposeReexportSpecifier(
       name,
       alias: aliasNode.text,
       atNode: spec,
+      typeOnly,
     });
   }
   return buildImportMatch(stmtNode, {
@@ -316,6 +520,7 @@ function decomposeReexportSpecifier(
     source,
     name,
     atNode: spec,
+    typeOnly,
   });
 }
 
@@ -420,6 +625,15 @@ function buildImportMatch(stmtNode: SyntaxNode, spec: ImportSpec): CaptureMatch 
   if (spec.literalSource === true) {
     m['@import.literal'] = syntheticCapture('@import.literal', spec.atNode, '');
   }
+  if (spec.kind.startsWith('reexport')) {
+    m['@import.exports-only'] = syntheticCapture('@import.exports-only', spec.atNode, '');
+  }
+  // Presence-only, like `@import.literal`: absent means "not erased", so the
+  // marker is added rather than spelled `'false'`, and every non-TypeScript
+  // provider's matches keep the shape they already have.
+  if (spec.typeOnly === true) {
+    m['@import.type-only'] = syntheticCapture('@import.type-only', spec.atNode, '');
+  }
   return m;
 }
 
@@ -434,5 +648,16 @@ function buildNamespaceDeclarationMatch(
   return {
     '@declaration.namespace': nodeToCapture('@declaration.namespace', namespaceExportNode),
     '@declaration.name': nodeToCapture('@declaration.name', aliasId),
+    '@declaration.binding-name': syntheticCapture('@declaration.binding-name', aliasId, ''),
+    ...(aliasId.type === 'string'
+      ? {
+          '@declaration.named-exports': syntheticCapture(
+            '@declaration.named-exports',
+            aliasId,
+            JSON.stringify([aliasId.text]),
+          ),
+        }
+      : {}),
+    '@declaration.is-exported': syntheticCapture('@declaration.is-exported', aliasId, 'true'),
   };
 }

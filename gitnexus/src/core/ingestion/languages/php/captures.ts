@@ -28,11 +28,21 @@
  *      a `@type-binding.alias` match binding the loop variable to the
  *      element type of the iterable (resolved from PHPDoc or scopeEnv).
  *
+ *   6. **PHPDoc `@var` property synthesis** — a docblock on an UNTYPED
+ *      property emits the `@type-binding.annotation` + `@declaration.property`
+ *      pair the native typed-property rules emit, which is the only way PHP
+ *      can declare a generic field type (#2833).
+ *
  * Pure given the input source text. No I/O, no globals consulted.
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
-import { findNodeAtRange, nodeToCapture, syntheticCapture } from '../../utils/ast-helpers.js';
+import {
+  nodeIfType,
+  nodeToCapture,
+  syntheticCapture,
+  walkNamedTree,
+} from '../../utils/ast-helpers.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
 import { synthesizePhpReceiverBinding } from './receiver-binding.js';
@@ -40,8 +50,41 @@ import { getPhpParser, getPhpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
 type SyntaxNode = ReturnType<ReturnType<typeof getPhpParser>['parse']>['rootNode'];
+
+const PHP_CALLABLE_CAPTURE_OPTIONS = {
+  functionNodeTypes: new Set([
+    'function_definition',
+    'method_declaration',
+    'anonymous_function',
+    'arrow_function',
+  ]),
+  callNodeTypes: new Set(['function_call_expression']),
+  parameterListNodeTypes: new Set(['formal_parameters', 'arguments']),
+  // tree-sitter-php has no 'optional_parameter' node (defaults ride on
+  // simple_parameter); property promotion is constructor-only and carries no
+  // callable-flow value (#2522 review).
+  parameterNodeTypes: new Set(['simple_parameter', 'variadic_parameter']),
+  bindingNodeTypes: new Set(['assignment_expression']),
+  assignmentNodeTypes: new Set(['assignment_expression']),
+  identifierNodeTypes: new Set(['name', 'qualified_name', 'namespace_name']),
+  functionScopedValueBindings: true,
+  emitCanonicalInvokeReference: true,
+  extractCallableReference: (node: SyntaxNode) => {
+    if (node.type !== 'function_call_expression') return undefined;
+    const args = node.childForFieldName('arguments');
+    const isFirstClass =
+      args?.namedChildren.some(
+        (child) => child !== null && child.type === 'variadic_placeholder',
+      ) === true;
+    const target = node.childForFieldName('function');
+    if (!isFirstClass || target === null || target.type === 'variable_name') return undefined;
+    return { name: target.text.replace(/^\\+/, ''), anchor: target };
+  },
+} as const;
 
 /** Declaration anchors that carry function-like arity metadata. */
 const FUNCTION_DECL_TAGS = ['@declaration.method', '@declaration.function'] as const;
@@ -53,6 +96,39 @@ const FUNCTION_NODE_TYPES = [
   'anonymous_function',
   'arrow_function',
 ] as const;
+
+/** A callable on the receiver spine cannot be encoded as an ordinary invocation. */
+function receiverCreatesCallable(
+  node: SyntaxNode | undefined,
+  cache: Map<number, boolean>,
+): boolean {
+  let current: SyntaxNode | null | undefined = node;
+  const path: number[] = [];
+  let result = false;
+  while (current != null) {
+    const cached = cache.get(current.id);
+    if (cached !== undefined) {
+      result = cached;
+      break;
+    }
+    path.push(current.id);
+    if (
+      current
+        .childForFieldName('arguments')
+        ?.namedChildren.some((child) => child.type === 'variadic_placeholder')
+    ) {
+      result = true;
+      break;
+    }
+    // Follow the receiver/callee, never a regular call's argument values.
+    current =
+      current.type === 'function_call_expression'
+        ? current.childForFieldName('function')
+        : current.firstNamedChild;
+  }
+  for (const id of path) cache.set(id, result);
+  return result;
+}
 
 export function emitPhpScopeCaptures(
   sourceText: string,
@@ -74,6 +150,10 @@ export function emitPhpScopeCaptures(
 
   const rawMatches = getPhpScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const receiverCallableCache = new Map<number, boolean>();
+  // One PHPDoc `@param` decision per callable, shared by the scope mask, the
+  // parameter and foreach bindings, and the local-inference drop below.
+  const docParamDecisions = createPhpDocParamDecisions();
 
   // Pre-scan: collect anchor node IDs of property_declaration nodes already
   // matched by the typed @declaration.property pattern (query.ts ~lines 95–98).
@@ -98,13 +178,31 @@ export function emitPhpScopeCaptures(
     }
   }
 
+  // The one full-tree walk: class/trait heritage, and PHPDoc `@var` on an
+  // untyped property. Run BEFORE the match loop rather than appended after it,
+  // because the property declarations the `@var` half claims must join
+  // `typedPropertyAnchorIds`: it emits the same `@declaration.property` the
+  // typed rule does, so without this the loose `@declaration.variable`
+  // catch-all would declare the very same node a second time under its
+  // `$`-sigilled name — exactly the duplicate the set above exists to suppress.
+  // Its matches are still appended in the original order after the loop.
+  const walked = synthesizePhpTreeWalkCaptures(tree.rootNode);
+  for (const id of walked.docPropertyAnchorIds) typedPropertyAnchorIds.add(id);
+
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
     // `@`; we put it back so the central extractor's prefix lookups work.
     const grouped: Record<string, Capture> = {};
+    // Parallel tag -> captured SyntaxNode map: the query hands us each matched
+    // node as c.node, so anchors resolve via a type-guarded lookup (nodeIfType)
+    // instead of re-deriving them with findNodeAtRange(tree.rootNode, ...) per
+    // match — the O(matches x rootChildren) root-walk fixed for go #1915 /
+    // python #1918, mirrored here.
+    const nodeMap: Record<string, SyntaxNode> = {};
     for (const c of m.captures) {
       const tag = '@' + c.name;
       grouped[tag] = nodeToCapture(tag, c.node);
+      nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
 
@@ -115,6 +213,20 @@ export function emitPhpScopeCaptures(
       const varCap = m.captures.find((c) => c.name === 'declaration.variable');
       if (varCap !== undefined && typedPropertyAnchorIds.has(varCap.node.id)) continue;
     }
+
+    // A local inference binding (`$x = new A()`, `$x = $y`, `$x = f()`,
+    // `$x = $o->m()`) for a documented formal whose `@param` tag was declined
+    // would type every use of the name in that callable and defeat its mask
+    // (`phpDeclinedDocParamsCapture`); drop it.
+    const localBindingAnchor =
+      nodeMap['@type-binding.constructor'] ?? nodeMap['@type-binding.alias'];
+    const localBindingName = grouped['@type-binding.name']?.text;
+    if (
+      localBindingAnchor !== undefined &&
+      localBindingName !== undefined &&
+      isDeclinedPhpDocParamLocal(localBindingAnchor, localBindingName, docParamDecisions)
+    )
+      continue;
 
     // Normalize PHP property declarations: strip leading `$` from
     // `@declaration.name` for @declaration.property matches. PHP stores
@@ -175,12 +287,7 @@ export function emitPhpScopeCaptures(
     // Decompose each `namespace_use_declaration` so `interpretPhpImport`
     // sees the kind/source/name/alias markers it consumes.
     if (grouped['@import.statement'] !== undefined) {
-      const stmtCapture = grouped['@import.statement'];
-      const stmtNode = findNodeAtRange(
-        tree.rootNode,
-        stmtCapture.range,
-        'namespace_use_declaration',
-      );
+      const stmtNode = nodeIfType(nodeMap['@import.statement'], 'namespace_use_declaration');
       if (stmtNode !== null) {
         const decomposed = splitNamespaceUseDeclaration(stmtNode);
         if (decomposed.length > 0) {
@@ -189,6 +296,13 @@ export function emitPhpScopeCaptures(
         }
       }
       // Defensive fallback: emit the raw match.
+      // Structural receiver chain for a call whose receiver is itself an
+      // expression, so resolution can type it by folding over structure
+      // instead of re-parsing the receiver's source text. Self-gating: a
+      // non-call match, an absent receiver, or a chain with no nameable base
+      // all leave `grouped` untouched.
+      if (!receiverCreatesCallable(nodeMap['@reference.receiver'], receiverCallableCache))
+        synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -196,19 +310,30 @@ export function emitPhpScopeCaptures(
     // Synthesize `$this` / `parent` receiver type-bindings on every
     // non-static method-like. Mirrors C#'s `this` / `base` synthesis.
     if (grouped['@scope.function'] !== undefined) {
+      // Structural receiver chain for a call whose receiver is itself an
+      // expression, so resolution can type it by folding over structure
+      // instead of re-parsing the receiver's source text. Self-gating: a
+      // non-call match, an absent receiver, or a chain with no nameable base
+      // all leave `grouped` untouched.
+      if (!receiverCreatesCallable(nodeMap['@reference.receiver'], receiverCallableCache))
+        synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      const fnNode = nodeIfType(nodeMap['@scope.function'], ...FUNCTION_NODE_TYPES);
+      const docParams = fnNode === null ? NO_PHP_DOC_PARAMS : docParamDecisions(fnNode);
+      // Shadow every declined `@param` name on this callable's own scope.
+      const declinedMask =
+        fnNode === null ? undefined : phpDeclinedDocParamsCapture(fnNode, docParams);
+      if (declinedMask !== undefined) grouped[PHP_DECLINED_DOC_PARAMS_TAG] = declinedMask;
       out.push(grouped);
-      const anchor = grouped['@scope.function']!;
-      const fnNode = findFunctionNode(tree.rootNode, anchor.range);
       if (fnNode !== null) {
         for (const synth of synthesizePhpReceiverBinding(fnNode)) {
           out.push(synth);
         }
         // Synthesize PHPDoc @param and @return type bindings for this fn.
-        for (const synth of synthesizePhpDocBindings(fnNode)) {
+        for (const synth of synthesizePhpDocBindings(fnNode, docParams)) {
           out.push(synth);
         }
         // Synthesize foreach loop variable bindings inside this fn body.
-        for (const synth of synthesizeForeachBindings(fnNode)) {
+        for (const synth of synthesizeForeachBindings(fnNode, docParams, docParamDecisions)) {
           out.push(synth);
         }
       }
@@ -219,8 +344,7 @@ export function emitPhpScopeCaptures(
     // registry can narrow overloads.
     const declTag = FUNCTION_DECL_TAGS.find((t) => grouped[t] !== undefined);
     if (declTag !== undefined) {
-      const anchor = grouped[declTag]!;
-      const fnNode = findFunctionNode(tree.rootNode, anchor.range);
+      const fnNode = nodeIfType(nodeMap[declTag], ...FUNCTION_NODE_TYPES);
       if (fnNode !== null) {
         const arity = computePhpArityMetadata(fnNode);
         if (arity.parameterCount !== undefined) {
@@ -254,14 +378,56 @@ export function emitPhpScopeCaptures(
     const callTag = (
       ['@reference.call.free', '@reference.call.member', '@reference.call.constructor'] as const
     ).find((t) => grouped[t] !== undefined);
+    if (callTag !== undefined || grouped['@type-binding.alias'] !== undefined) {
+      const possibleFirstClass =
+        callTag !== undefined
+          ? nodeIfType(nodeMap[callTag], 'function_call_expression')
+          : nodeIfType(nodeMap['@type-binding.alias'], 'assignment_expression')?.childForFieldName(
+              'right',
+            );
+      const argumentsNode = possibleFirstClass?.childForFieldName('arguments');
+      const calleeNode = possibleFirstClass?.childForFieldName('function');
+      if (
+        possibleFirstClass &&
+        calleeNode &&
+        argumentsNode &&
+        (grouped['@reference.qualified-name'] !== undefined ||
+          grouped['@type-binding.qualified-callee'] !== undefined)
+      ) {
+        // The grammar treats some PHP identifier bytes as whitespace outside
+        // the callee. Refuse that shortened name instead of borrowing a factory.
+        const gap = possibleFirstClass.namedChildren
+          .filter(
+            (node) =>
+              node.type === 'comment' &&
+              node.startIndex >= calleeNode.endIndex &&
+              node.endIndex <= argumentsNode.startIndex,
+          )
+          .reduce(
+            (text, comment) => text.replace(comment.text, ''),
+            sourceText.slice(calleeNode.endIndex, argumentsNode.startIndex),
+          );
+        if (/[^\S\x00-\x7F]/u.test(gap)) continue;
+      }
+      if (
+        argumentsNode?.namedChildren.some(
+          (child) => child !== null && child.type === 'variadic_placeholder',
+        ) === true
+      ) {
+        // PHP 8.1 `target(...)` creates a Closure; it does not invoke target.
+        // Callable-flow synthesis below owns this site as a seed.
+        continue;
+      }
+    }
     if (callTag !== undefined && grouped['@reference.arity'] === undefined) {
-      const anchor = grouped[callTag]!;
-      const callNode =
-        findNodeAtRange(tree.rootNode, anchor.range, 'function_call_expression') ??
-        findNodeAtRange(tree.rootNode, anchor.range, 'member_call_expression') ??
-        findNodeAtRange(tree.rootNode, anchor.range, 'nullsafe_member_call_expression') ??
-        findNodeAtRange(tree.rootNode, anchor.range, 'scoped_call_expression') ??
-        findNodeAtRange(tree.rootNode, anchor.range, 'object_creation_expression');
+      const callNode = nodeIfType(
+        nodeMap[callTag],
+        'function_call_expression',
+        'member_call_expression',
+        'nullsafe_member_call_expression',
+        'scoped_call_expression',
+        'object_creation_expression',
+      );
       if (callNode !== null) {
         const argList = callNode.childForFieldName('arguments');
         const args: SyntaxNode[] = [];
@@ -287,21 +453,171 @@ export function emitPhpScopeCaptures(
       }
     }
 
+    // Structural receiver chain for a call whose receiver is itself an
+    // expression, so resolution can type it by folding over structure
+    // instead of re-parsing the receiver's source text. Self-gating: a
+    // non-call match, an absent receiver, or a chain with no nameable base
+    // all leave `grouped` untouched.
+    if (!receiverCreatesCallable(nodeMap['@reference.receiver'], receiverCallableCache))
+      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
+
+  out.push(...walked.inheritance);
+  out.push(...walked.docProperties);
+  out.push(...synthesizeCallableFlowCaptures(tree.rootNode, PHP_CALLABLE_CAPTURE_OPTIONS));
 
   return out;
 }
 
-/** Find the first PHP function-like node at the given range. */
-function findFunctionNode(rootNode: SyntaxNode, range: Capture['range']): SyntaxNode | null {
-  for (const nodeType of FUNCTION_NODE_TYPES) {
-    const n = findNodeAtRange(rootNode, range, nodeType);
-    if (n !== null) return n as SyntaxNode;
+// ─── PHP whole-tree synthesis ────────────────────────────────────────────────
+
+/**
+ * The single `walkNamedTree` pass of `emitPhpScopeCaptures`, dispatching every
+ * synthesis that needs to see the whole tree.
+ *
+ * ONE walk, not one per synthesis. A tree-sitter node walk is not cheap next to
+ * the work it feeds: measured on a 1.2k-line PHP source (9.6k nodes), a single
+ * `walkNamedTree` pass costs 7.4 ms against 2.1 ms to PARSE the file, because
+ * every step materializes node wrappers across the N-API boundary. So a new
+ * node kind is a branch here rather than a pass of its own — the two below emit
+ * into separate arrays, and `emitPhpScopeCaptures` appends them in the order
+ * they were appended when they were two passes.
+ *
+ * The `@reference.inherits` half exists so the registry-primary
+ * scope-resolution path emits EXTENDS / IMPLEMENTS edges (mirrors C#
+ * `synthesizeCsharpInheritanceReferences` / C++ `emitCppInheritanceCaptures`).
+ * Without it, PHP inheritance edges came only from the legacy heritage-capture
+ * leg (removed in #942), which the worker pipeline drops for registry-primary
+ * languages (issue #1951). See {@link emitPhpDocPropertyBinding} for the other.
+ */
+function synthesizePhpTreeWalkCaptures(root: SyntaxNode): {
+  readonly inheritance: readonly CaptureMatch[];
+  readonly docProperties: readonly CaptureMatch[];
+  readonly docPropertyAnchorIds: ReadonlySet<number>;
+} {
+  const inheritance: CaptureMatch[] = [];
+  const docProperties: CaptureMatch[] = [];
+  const docPropertyAnchorIds = new Set<number>();
+  walkNamedTree(root, (node) => {
+    if (node.type === 'class_declaration' || node.type === 'trait_declaration') {
+      emitPhpHeritageReferences(node, inheritance);
+    } else if (node.type === 'property_declaration') {
+      emitPhpDocPropertyBinding(node, docProperties, docPropertyAnchorIds);
+    }
+  });
+  return { inheritance, docProperties, docPropertyAnchorIds };
+}
+
+/**
+ * Emit `@reference.inherits` for the heritage of one `class_declaration` or
+ * `trait_declaration`.
+ *
+ * Scope matches the legacy PHP heritage query (tree-sitter-queries.ts
+ * PHP_QUERIES extends / implements / trait-use captures):
+ *
+ *   1. `class_declaration` > `base_clause` > [(name) (qualified_name)] — extends
+ *   2. `class_declaration` > `class_interface_clause` > [(name) (qualified_name)] — implements
+ *   3. `class_declaration` body `use_declaration` > [(name) (qualified_name)] — trait use
+ *   4. `trait_declaration` body `use_declaration` > [(name) (qualified_name)] — trait use
+ *
+ * The EXTENDS-vs-IMPLEMENTS split is decided downstream from the resolved
+ * target's symbol kind (`preEmitInheritanceEdges`: `Interface` → IMPLEMENTS,
+ * else EXTENDS), so all bases emit the same `inherits` kind here. The base
+ * lookup name is normalized to its bare simple identifier (`Foo\Bar\Base` →
+ * `Base`) to match the V1 simple-name `findClassBindingInScope` contract.
+ *
+ * NOTE (#1951 trait-use parity): a PHP `use Trait;` is emitted as an IMPLEMENTS
+ * edge — `preEmitInheritanceEdges` (run.ts) maps a
+ * resolved `Interface` OR `Trait` target to IMPLEMENTS (`type === 'Interface'
+ * || type === 'Trait' ? 'IMPLEMENTS' : 'EXTENDS'`), so `use Trait` resolves to
+ * IMPLEMENTS on both the legacy and registry-primary paths.
+ */
+function emitPhpHeritageReferences(node: SyntaxNode, out: CaptureMatch[]): void {
+  if (node.type === 'class_declaration') {
+    // extends: single base_clause child carrying one base name.
+    const baseClause = findNamedChild(node, 'base_clause');
+    if (baseClause !== null) emitPhpBaseNames(baseClause, out);
+    // implements: class_interface_clause may list several interfaces.
+    const ifaceClause = findNamedChild(node, 'class_interface_clause');
+    if (ifaceClause !== null) emitPhpBaseNames(ifaceClause, out);
+  }
+  // trait use: `use TraitName;` inside the class body, and trait-uses-trait:
+  // `use OtherTrait;` inside a trait body.
+  emitPhpTraitUses(node, out);
+}
+
+/**
+ * Emit `@reference.inherits` for every `use_declaration` (trait use) in the
+ * declaration body of `node` (a class_declaration or trait_declaration).
+ * Class-body `use_declaration` is the trait-use node (distinct from the
+ * top-level `namespace_use_declaration` import node).
+ */
+function emitPhpTraitUses(node: SyntaxNode, out: CaptureMatch[]): void {
+  const body = node.childForFieldName('body');
+  if (body === null || body.type !== 'declaration_list') return;
+  for (let i = 0; i < body.namedChildCount; i++) {
+    const child = body.namedChild(i);
+    if (child !== null && child.type === 'use_declaration') {
+      emitPhpBaseNames(child, out);
+    }
+  }
+}
+
+/**
+ * Walk the named children of a heritage clause (`base_clause`,
+ * `class_interface_clause`, or `use_declaration`) and emit one
+ * `@reference.inherits` match per `name` / `qualified_name` base. The lookup
+ * name is the bare tail identifier so `findClassBindingInScope` resolves it.
+ */
+function emitPhpBaseNames(clause: SyntaxNode, out: CaptureMatch[]): void {
+  for (let i = 0; i < clause.namedChildCount; i++) {
+    const base = clause.namedChild(i);
+    if (base === null) continue;
+    if (base.type !== 'name' && base.type !== 'qualified_name') continue;
+    const bareName = phpBareBaseName(base);
+    if (bareName === '') continue;
+    out.push({
+      '@reference.inherits': nodeToCapture('@reference.inherits', base),
+      '@reference.name': syntheticCapture('@reference.name', base, bareName),
+    });
+  }
+}
+
+/**
+ * Normalize a PHP base node to its bare simple identifier:
+ *   `Base`            (name)          → `Base`
+ *   `Foo\Bar\Base`    (qualified_name)→ `Base`  (last `name` child)
+ *   `\Foo\Base`       (qualified_name)→ `Base`
+ * Mirrors C#'s `terminalTypeNameNode`: strip the qualifier tail so the V1
+ * simple-name scope-chain lookup resolves the target def.
+ */
+function phpBareBaseName(base: SyntaxNode): string {
+  if (base.type === 'name') return base.text;
+  if (base.type === 'qualified_name') {
+    // qualified_name holds one or more `name` children (plus `\` separators);
+    // the bare class is the last `name` child.
+    for (let i = base.namedChildCount - 1; i >= 0; i--) {
+      const child = base.namedChild(i);
+      if (child !== null && child.type === 'name') return child.text;
+    }
+    // Fallback: split the raw text on the namespace separator.
+    const segs = base.text.split('\\').filter((s) => s.length > 0);
+    return segs.length > 0 ? segs[segs.length - 1]! : '';
+  }
+  return '';
+}
+
+/** Find the first named child of `node` with the given type. */
+function findNamedChild(node: SyntaxNode, type: string): SyntaxNode | null {
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const child = node.namedChild(i);
+    if (child !== null && child.type === type) return child;
   }
   return null;
 }
 
+/** Pre-order walk over named children, invoking `cb` on each node. */
 // ─── PHP receiver normalization ──────────────────────────────────────────────
 
 /**
@@ -335,8 +651,7 @@ function normalizePhpReceiver(raw: string): string {
   let text = raw.replace(/\?->/g, '.').replace(/->/g, '.');
   // Strip a trailing `?` (null-safe fragment on the last object node).
   text = text.replace(/\?$/, '');
-  // Collapse any doubled dots from `?->` where `?` was on its own.
-  text = text.replace(/\.{2,}/g, '.');
+  // Keep argument spelling, including the first-class callable placeholder `...`.
   // Strip trailing dot.
   text = text.replace(/\.$/, '');
 
@@ -386,6 +701,502 @@ function inferPhpArgType(argNode: SyntaxNode): string {
 
 /** PHP 8+ attribute_list nodes that appear between PHPDoc and method. */
 const SKIP_SIBLING_TYPES = new Set(['attribute_list', 'attribute', 'comment']);
+
+/**
+ * Containers through which a destructuring TARGET reaches the variable it
+ * binds: `[$a, $x] = …`, `list($x) = …`, nested lists, `foreach (… as $k => $x)`
+ * pairs and `&$x` by-reference wrappers. A `variable_name` reached only
+ * through these is (re)bound; one reached through a member, subscript,
+ * nullsafe or static-property access is READ as the base of a write INTO it
+ * (`$x->p = …`, `$x[0] = …`, `unset($x->p)`, `[$x->p => $item] = …`) and is
+ * not rebound. A plain variable used as a destructuring KEY (`[$k => $v]`)
+ * is also counted as bound — a false decline, in the safe direction.
+ */
+const PHP_DESTRUCTURING_CONTAINERS: ReadonlySet<string> = new Set([
+  'list_literal',
+  'array_creation_expression',
+  'array_element_initializer',
+  'pair',
+  'by_ref',
+]);
+
+/** Calls that write locals the AST cannot name; see `phpBodyWriteFacts`. */
+const PHP_OPAQUE_WRITE_CALLS: ReadonlySet<string> = new Set(['extract', 'eval', 'parse_str']);
+
+/**
+ * `$name` spellings of a callable's formal parameters (simple, variadic,
+ * promoted). A promoted by-reference formal (`public &$user`) wraps its
+ * `variable_name` in a `by_ref` node; it is a formal like any other.
+ */
+function phpParameterNames(fnNode: SyntaxNode): string[] {
+  const params = fnNode.childForFieldName('parameters');
+  if (params === null) return [];
+  const names: string[] = [];
+  for (let i = 0; i < params.namedChildCount; i++) {
+    let name = params.namedChild(i)?.childForFieldName('name') ?? null;
+    if (name !== null && name.type === 'by_ref') name = name.firstNamedChild;
+    if (name !== null && name.type === 'variable_name') names.push(name.text);
+  }
+  return names;
+}
+
+/**
+ * Add to `out` every variable that `target` — an assignment left side, a
+ * `foreach` value, an `unset` operand, a `global` entry — binds ITSELF: the
+ * variable node, or a variable reached only through destructuring containers.
+ * Never one reached through a member/subscript/property access, whose base is
+ * read, not rebound.
+ */
+function collectBoundVariables(target: SyntaxNode | null, out: Set<string>): void {
+  if (target === null) return;
+  if (target.type === 'variable_name') {
+    out.add(target.text);
+    return;
+  }
+  if (!PHP_DESTRUCTURING_CONTAINERS.has(target.type)) return;
+  for (let i = 0; i < target.namedChildCount; i++) collectBoundVariables(target.namedChild(i), out);
+}
+
+/**
+ * The binding positions of `foreach (<iterable> as $v)` / `as $k => $v` /
+ * `as [$a, $b]` / `as &$v`: every named child after the iterable (the first
+ * one, which is only READ) and before the body.
+ */
+function foreachBindingSites(node: SyntaxNode): SyntaxNode[] {
+  const body = node.childForFieldName('body');
+  const sites: SyntaxNode[] = [];
+  for (let i = 1; i < node.namedChildCount; i++) {
+    const child = node.namedChild(i);
+    if (child !== null && (body === null || child.id !== body.id)) sites.push(child);
+  }
+  return sites;
+}
+
+/** Every named child of `node` as a binding target (`global $a, $b;`, `unset($a, $b->p)`, `f(&$a)`). */
+function collectChildBindings(node: SyntaxNode, out: Set<string>): void {
+  for (let i = 0; i < node.namedChildCount; i++) collectBoundVariables(node.namedChild(i), out);
+}
+
+/** The parameters of a NESTED callable (closure, arrow function, nested named function): they shadow the outer variables inside it. */
+function collectParameterBindings(params: SyntaxNode, out: Set<string>): void {
+  for (let i = 0; i < params.namedChildCount; i++) {
+    let pname = params.namedChild(i)?.childForFieldName('name') ?? null;
+    if (pname !== null && pname.type === 'by_ref') pname = pname.firstNamedChild;
+    if (pname !== null && pname.type === 'variable_name') out.add(pname.text);
+  }
+}
+
+/**
+ * Add to `out` every local that `node` (re)binds. One clause per grammar
+ * position:
+ *
+ *   - `assignment_expression` / `augmented_assignment_expression`: the LEFT
+ *     side is the target (`$x = …`, `[$a, $x] = …`, `$x ??= …`).
+ *   - `reference_assignment_expression`: `$x =& $y` rebinds `$x`, and `$y =& $x`
+ *     exposes `$x` to writes through `$y` — EITHER side counts.
+ *   - `foreach_statement`: every binding site after the iterable (`$v`,
+ *     `$k => $v`, `[$a, $b]`, `&$v`).
+ *   - `catch_clause`: the `name` field.
+ *   - `formal_parameters` of a nested callable: a same-named parameter
+ *     shadows the outer variable inside it.
+ *   - `static_variable_declaration` (`static $x`), `global_declaration`
+ *     (`global $x`), `unset_statement` (`unset($x)` — but not `unset($x->p)`).
+ *   - `by_ref` anywhere in the body (`[&$x]`, `use (&$x)`, `as &$x`) and the
+ *     `reference_modifier` of a call-time by-reference `argument` (`f(&$x)`,
+ *     removed in PHP 5.4): the alias can be written through later. The
+ *     modifier is collected rather than every `argument`, since it is rare.
+ *   - `formal_parameters` of a nested NAMED function count too: the inner
+ *     body would otherwise climb to the outer tag for its own untyped `$x`.
+ *
+ * A by-VALUE closure capture (`use ($x)`) is not a rebinding: it copies the
+ * value when the closure is created, and an assignment inside the closure
+ * body is already seen by the assignment clause, since the scan covers nested
+ * bodies. A variable handed to a by-reference PARAMETER of a callee
+ * (`preg_match($re, $s, $m)`, a user `fill(&$out)`) is not seen either: the
+ * guard does not read callee signatures.
+ *
+ * Writes the grammar cannot name (`$$name = …`, `extract()`, …) are handled by
+ * `phpBodyWriteFacts.opaque`, which declines every tag of the callable.
+ */
+function collectReboundNames(node: SyntaxNode, out: Set<string>): void {
+  switch (node.type) {
+    case 'assignment_expression':
+    case 'augmented_assignment_expression':
+      collectBoundVariables(node.childForFieldName('left'), out);
+      return;
+    case 'reference_assignment_expression':
+      collectBoundVariables(node.childForFieldName('left'), out);
+      collectBoundVariables(node.childForFieldName('right'), out);
+      return;
+    case 'foreach_statement':
+      for (const site of foreachBindingSites(node)) collectBoundVariables(site, out);
+      return;
+    case 'catch_clause':
+      collectBoundVariables(node.childForFieldName('name'), out);
+      return;
+    case 'formal_parameters':
+      collectParameterBindings(node, out);
+      return;
+    case 'global_declaration':
+    case 'unset_statement':
+      collectChildBindings(node, out);
+      return;
+    case 'static_variable_declaration':
+      collectBoundVariables(node.childForFieldName('name'), out);
+      return;
+    // A reference taken in the body — `[&$x]`, `use (&$x)`, `as &$x` —
+    // aliases the variable, and a write through the alias later rebinds it unseen.
+    case 'by_ref':
+      collectBoundVariables(node, out);
+      return;
+    // `f(&$x)`: a call-time by-reference argument is the same alias escape.
+    // (A `reference_modifier` on a parameter or a callable is not a write.)
+    case 'reference_modifier': {
+      const argument = node.parent;
+      if (argument !== null && argument.type === 'argument') collectChildBindings(argument, out);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+const PHP_REBINDING_NODE_TYPES: readonly string[] = [
+  'assignment_expression',
+  'augmented_assignment_expression',
+  'reference_assignment_expression',
+  'foreach_statement',
+  'catch_clause',
+  'formal_parameters',
+  'global_declaration',
+  'unset_statement',
+  'static_variable_declaration',
+  'by_ref',
+  'reference_modifier',
+];
+
+/**
+ * Callee spellings `phpBodyWriteFacts` must inspect. A call can only reach
+ * `extract`, `eval` or `parse_str` if the body's text contains that name
+ * (case-insensitively; PHP identifiers cannot be split), so a body without it
+ * never materializes its call nodes.
+ */
+const PHP_OPAQUE_CALL_TEXT_RE = /extract|eval|parse_str/i;
+
+/**
+ * The builtin a call invokes, lower-cased (PHP function names are
+ * case-insensitive), when it is spelled as a bare `name` (`extract`,
+ * `EXTRACT`) or a fully qualified global `qualified_name` with no namespace
+ * prefix (`\\extract`). `Foo\\extract`, `\\Foo\\extract` and
+ * `namespace\\extract` are other functions and yield null.
+ */
+function phpBuiltinCallee(call: SyntaxNode): string | null {
+  const fn = call.childForFieldName('function');
+  if (fn === null) return null;
+  if (fn.type === 'name') return fn.text.toLowerCase();
+  if (fn.type === 'qualified_name') {
+    // `prefix` is a MULTIPLE field: `\\extract` has only the anonymous `\\`
+    // token there, while `Foo\\extract` and `\\Foo\\extract` also carry a
+    // named `namespace_name` (for the latter AFTER the leading `\\`, so the
+    // first prefix child alone cannot tell them apart). Any named prefix child
+    // names a function in another namespace.
+    if (fn.childrenForFieldName('prefix').some((child) => child !== null && child.isNamed))
+      return null;
+    const tail = fn.namedChild(fn.namedChildCount - 1);
+    return tail === null || tail.type !== 'name' ? null : tail.text.toLowerCase();
+  }
+  return null;
+}
+
+/** The `argument` nodes of a call, in order — `comment` children are not arguments. */
+function phpCallArguments(call: SyntaxNode): SyntaxNode[] {
+  const args = call.childForFieldName('arguments');
+  if (args === null) return [];
+  const out: SyntaxNode[] = [];
+  for (let i = 0; i < args.namedChildCount; i++) {
+    const child = args.namedChild(i);
+    if (child !== null && child.type === 'argument') out.push(child);
+  }
+  return out;
+}
+
+/** The value expression of an `argument` (the named child that is not its `name:` label). */
+function phpArgumentValue(arg: SyntaxNode): SyntaxNode | null {
+  const label = arg.childForFieldName('name');
+  for (let i = arg.namedChildCount - 1; i >= 0; i--) {
+    const child = arg.namedChild(i);
+    if (child !== null && child.type !== 'comment' && (label === null || child.id !== label.id))
+      return child;
+  }
+  return null;
+}
+
+/**
+ * How a `parse_str` call writes: `'target'` when it is the two-argument
+ * positional form (it writes only into its second argument, an ordinary
+ * target — read by `phpBodyWriteFacts`), `'opaque'` for the one-argument
+ * form (it writes the current symbol table), for any named argument
+ * (`result: $x` — the writer is the label, not the position, so the call is
+ * treated like the one-argument form rather than modelled), and for a
+ * first-class callable `parse_str(...)`.
+ */
+function phpParseStrMode(call: SyntaxNode): 'target' | 'opaque' {
+  const args = phpCallArguments(call);
+  if (args.length < 2) return 'opaque';
+  if (args.some((arg) => arg.childForFieldName('name') !== null)) return 'opaque';
+  return 'target';
+}
+
+/**
+ * `"${name}"` / heredoc `${name}`: string interpolation of a plain variable,
+ * spelled with braces. The grammar gives it a `dynamic_variable_name` whose
+ * only named child is a bare `name`, but it READS `$name` and writes nothing.
+ * `"${$x}"` and `"${expr}"` (a variable variable inside the string) do not
+ * match and stay opaque.
+ */
+function isPhpInterpolatedPlainVariable(node: SyntaxNode): boolean {
+  const parent = node.parent;
+  if (parent === null || (parent.type !== 'encapsed_string' && parent.type !== 'heredoc_body'))
+    return false;
+  return node.namedChildCount === 1 && node.firstNamedChild?.type === 'name';
+}
+
+/** A call to `extract()`, `eval()` or an opaque-form `parse_str()` (see `phpParseStrMode`). */
+function isPhpOpaqueWriteCall(call: SyntaxNode): boolean {
+  const callee = phpBuiltinCallee(call);
+  if (callee === null || !PHP_OPAQUE_WRITE_CALLS.has(callee)) return false;
+  return callee !== 'parse_str' || phpParseStrMode(call) === 'opaque';
+}
+
+/**
+ * Everything the `@param` guard needs to know about one callable body, from
+ * ONE descendant scan, so the cost is linear in the body however many tags
+ * the docblock carries.
+ *
+ * `opaque` is true when the body writes locals the AST cannot name: a
+ * `dynamic_variable_name` (`$$name = …`, `${'user'} = …` — the overwritten
+ * variable is a runtime value; a `$$x` READ trips it too, since the grammar
+ * does not distinguish the two uses, but `"${name}"` interpolation does not —
+ * see `isPhpInterpolatedPlainVariable`), or a call to `extract()`, `eval()`,
+ * or `parse_str()` in its opaque forms, spelled bare, upper-cased or fully
+ * qualified (`\\extract`); a first-class callable `extract(...)` counts too.
+ * `rebound` holds every local rebound anywhere in the body — any
+ * `collectReboundNames` position at any depth (a nested closure's own
+ * `$x = …` is counted too, a false decline in the safe direction), and the
+ * target of a positional two-argument `parse_str($q, $x)`.
+ */
+interface PhpBodyWriteFacts {
+  readonly opaque: boolean;
+  readonly rebound: ReadonlySet<string>;
+}
+
+function phpBodyWriteFacts(body: SyntaxNode): PhpBodyWriteFacts {
+  const rebound = new Set<string>();
+  let opaque = false;
+  const types = PHP_OPAQUE_CALL_TEXT_RE.test(body.text)
+    ? [...PHP_REBINDING_NODE_TYPES, 'dynamic_variable_name', 'function_call_expression']
+    : [...PHP_REBINDING_NODE_TYPES, 'dynamic_variable_name'];
+  for (const node of body.descendantsOfType(types)) {
+    if (node.type === 'dynamic_variable_name') {
+      if (!isPhpInterpolatedPlainVariable(node)) opaque = true;
+    } else if (node.type === 'function_call_expression') {
+      if (isPhpOpaqueWriteCall(node)) opaque = true;
+      else if (phpBuiltinCallee(node) === 'parse_str') {
+        const out = phpCallArguments(node)[1];
+        collectBoundVariables(out === undefined ? null : phpArgumentValue(out), rebound);
+      }
+    } else {
+      collectReboundNames(node, rebound);
+    }
+  }
+  return { opaque, rebound };
+}
+
+/**
+ * What one callable's PHPDoc `@param` tags may do, decided ONCE per callable
+ * and shared by every consumer: the parameter binding
+ * (`synthesizePhpDocBindings`), the foreach element type (`synthesizeForeachBindings`),
+ * the scope mask (`phpDeclinedDocParamsCapture`) and the local-inference drop
+ * (`isDeclinedPhpDocParamLocal`).
+ *
+ *   - `types` — `$name → normalized type` for every tag allowed to type its
+ *     formal. The standard `@param Type $name` order wins over the alternate
+ *     `@param $name Type` order; a repeated tag keeps the last type, which is
+ *     what the per-tag emission used to leave in the scope.
+ *   - `declined` — formals whose tag would have typed them but was refused:
+ *     the name is rebound somewhere in the body, or the body has opaque
+ *     writes. These are SHADOWED, not just left untyped (see
+ *     `phpDeclinedDocParamsCapture`).
+ *
+ * A tag on a name that is not a formal (doc drift) or on `$this` (the
+ * provider binds the receiver itself) is in neither set: it types nothing and
+ * shadows nothing. Why a rebound documented formal is declined at all: the
+ * scope keeps the STRONGER of two same-named facts, and a
+ * `parameter-annotation` outranks a local's `constructor-inferred` type
+ * (`typeBindingStrength`), so `@param AuditLog $user` beside
+ * `$user = new User()` would type `$user->save()` as `AuditLog::save`.
+ * Mirrors the Ruby provider's `yardParamNameIsBindable`.
+ */
+interface PhpDocParamDecision {
+  readonly types: ReadonlyMap<string, string>;
+  readonly declined: ReadonlySet<string>;
+}
+
+const NO_PHP_DOC_PARAMS: PhpDocParamDecision = { types: new Map(), declined: new Set() };
+
+/** `$name → normalized type` for every `@param` tag in a comment block (standard order first). */
+function phpDocParamTags(commentBlock: string): Map<string, string> {
+  const tags = new Map<string, string>();
+  PHPDOC_PARAM_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PHPDOC_PARAM_RE.exec(commentBlock)) !== null) {
+    const typeName = normalizePhpDocType(m[1]);
+    if (typeName !== null) tags.set('$' + m[2], typeName);
+  }
+  const standard = new Set(tags.keys());
+  PHPDOC_PARAM_ALT_RE.lastIndex = 0;
+  while ((m = PHPDOC_PARAM_ALT_RE.exec(commentBlock)) !== null) {
+    const paramName = '$' + m[1];
+    if (standard.has(paramName)) continue;
+    const typeName = normalizePhpDocType(m[2]);
+    if (typeName !== null) tags.set(paramName, typeName);
+  }
+  return tags;
+}
+
+function decidePhpDocParams(fnNode: SyntaxNode): PhpDocParamDecision {
+  const commentBlock = collectPrecedingComments(fnNode);
+  if (commentBlock === '') return NO_PHP_DOC_PARAMS;
+  const tags = phpDocParamTags(commentBlock);
+  if (tags.size === 0) return NO_PHP_DOC_PARAMS;
+  const formals = new Set(phpParameterNames(fnNode));
+  const body = fnNode.childForFieldName('body');
+  let facts: PhpBodyWriteFacts | undefined;
+  const types = new Map<string, string>();
+  const declined = new Set<string>();
+  for (const [name, typeName] of tags) {
+    if (name === '$this' || !formals.has(name)) continue;
+    if (body !== null) {
+      facts ??= phpBodyWriteFacts(body);
+      if (facts.opaque || facts.rebound.has(name)) {
+        declined.add(name);
+        continue;
+      }
+    }
+    types.set(name, typeName);
+  }
+  return types.size === 0 && declined.size === 0 ? NO_PHP_DOC_PARAMS : { types, declined };
+}
+
+/** Per-file memo of `decidePhpDocParams`, keyed by the callable node's id. */
+type PhpDocParamDecisions = (fnNode: SyntaxNode) => PhpDocParamDecision;
+
+function createPhpDocParamDecisions(): PhpDocParamDecisions {
+  const memo = new Map<number, PhpDocParamDecision>();
+  return (fnNode) => {
+    let decision = memo.get(fnNode.id);
+    if (decision === undefined) {
+      decision = decidePhpDocParams(fnNode);
+      memo.set(fnNode.id, decision);
+    }
+    return decision;
+  };
+}
+
+/** The capture that carries a callable's shadowed names; read by `phpScopeOwnsReceivers`. */
+const PHP_DECLINED_DOC_PARAMS_TAG = '@receiver-owner.declined-doc-params';
+
+/** The callables whose `@param` tags become type bindings (`synthesizePhpDocBindings`). */
+function isPhpDocumentedCallable(node: SyntaxNode): boolean {
+  return node.type === 'method_declaration' || node.type === 'function_definition';
+}
+
+/** The nearest enclosing callable of `node` — the scope a binding anchored there lands in. */
+function enclosingPhpCallable(node: SyntaxNode): SyntaxNode | null {
+  for (let cur = node.parent; cur !== null; cur = cur.parent) {
+    if ((FUNCTION_NODE_TYPES as readonly string[]).includes(cur.type)) return cur;
+  }
+  return null;
+}
+
+/**
+ * A declined tag SHADOWS its name. Declining alone left the name to whatever
+ * other evidence the engine holds, none of it flow-sensitive: one binding per
+ * name per scope, so a later `$x = new A()` typed an EARLIER `$x->m()`; a
+ * call-result alias `$x = $x->where()` typed the name by method name; the
+ * single-owner method-name fallback (`php-unresolved-receiver-fallback`)
+ * picked the one workspace class with that method; and the walk climbed to a
+ * same-named module-scope variable. Each turned an edge the tag got right
+ * into a wrong one.
+ *
+ * So the declaring callable's scope MASKS every declined formal — the
+ * `Scope.ownsReceivers` contract (`isReceiverOwnedButUnbound`): a receiver the
+ * scope owns but cannot type is a definitive negative, recorded as a
+ * `receiver-owned-but-unbound` suppression BEFORE lookup, and the lexical walk
+ * stops there instead of climbing. The mask yields to a binding in the same
+ * scope, so the local inference bindings for a declined name are dropped in
+ * the same callable (`isDeclinedPhpDocParamLocal`); a native type hint on the
+ * formal is not dropped and still wins, as before.
+ *
+ * Rides the callable's own `@scope.function` match, outside the `@scope.`
+ * namespace so `anchorCaptureFor` cannot mistake it for the anchor. Returns
+ * `undefined` when nothing is declined, so every other callable's capture set
+ * is unchanged. Names are sorted so the capture text is order-stable.
+ */
+function phpDeclinedDocParamsCapture(
+  fnNode: SyntaxNode,
+  decision: PhpDocParamDecision,
+): Capture | undefined {
+  if (decision.declined.size === 0 || !isPhpDocumentedCallable(fnNode)) return undefined;
+  return syntheticCapture(
+    PHP_DECLINED_DOC_PARAMS_TAG,
+    fnNode,
+    JSON.stringify([...decision.declined].sort()),
+  );
+}
+
+/**
+ * `LanguageProvider.scopeOwnsReceivers` for PHP — the read side of
+ * `phpDeclinedDocParamsCapture`, kept beside it so the tag has one producer
+ * and one consumer.
+ */
+export function phpScopeOwnsReceivers(match: CaptureMatch): ReadonlySet<string> | undefined {
+  const raw = match[PHP_DECLINED_DOC_PARAMS_TAG]?.text;
+  if (raw === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed)) return undefined;
+  const names = parsed.filter(
+    (name): name is string => typeof name === 'string' && name.length > 0,
+  );
+  return names.length > 0 ? new Set(names) : undefined;
+}
+
+/**
+ * True when a local inference binding for `name` anchored at `anchor` would
+ * land in the scope of a callable that declined its `@param` tag for `name`.
+ * Such a binding (`$x = new A()`, `$x = $y`, `$x = f()`, `$x = $o->m()`, a
+ * foreach element type) is dropped: the engine applies it to every use of the
+ * name in the scope, before and after the write alike, and it would also
+ * defeat the mask (`phpDeclinedDocParamsCapture`). Cost: a documented formal
+ * that is reassigned from a constructor before use (`$x = new User();
+ * $x->save();`) loses that edge too — the engine cannot tell it from the
+ * write-after-use order.
+ */
+function isDeclinedPhpDocParamLocal(
+  anchor: SyntaxNode,
+  name: string,
+  decisions: PhpDocParamDecisions,
+): boolean {
+  const callable = enclosingPhpCallable(anchor);
+  return (
+    callable !== null && isPhpDocumentedCallable(callable) && decisions(callable).declined.has(name)
+  );
+}
 
 /** Regex for PHPDoc @param: standard `@param Type $name` */
 const PHPDOC_PARAM_RE = /@param\s+(\S+)\s+\$(\w+)/g;
@@ -463,21 +1274,55 @@ const PHP_PRIMITIVES = new Set([
 ]);
 
 /**
- * Collect comment text from siblings immediately before `fnNode`.
- * Skips PHP 8+ attribute_list nodes.
+ * The comment siblings immediately preceding `node`, in SOURCE order (the
+ * nearest comment last), stopping at the first named sibling that is not a
+ * comment or a PHP 8+ attribute.
+ *
+ * The single implementation of that chain walk. Every PHPDoc reader in this
+ * file wants the same siblings under the same stop rule — `@param`/`@return` on
+ * a method, `@var` for a foreach element type, `@var` for a field type — and
+ * three hand-copied walks meant a fix to the stop rule (attributes between the
+ * docblock and the declaration, say) could land on one reader and not the
+ * others, which shows up as a field typed differently from its own foreach
+ * element type.
  */
-function collectPrecedingComments(fnNode: SyntaxNode): string {
-  const texts: string[] = [];
-  let sibling = fnNode.previousSibling;
+function precedingCommentSiblings(node: SyntaxNode): SyntaxNode[] {
+  const comments: SyntaxNode[] = [];
+  let sibling = node.previousSibling;
   while (sibling !== null) {
     if (sibling.type === 'comment') {
-      texts.unshift(sibling.text);
+      comments.unshift(sibling);
     } else if (sibling.isNamed && !SKIP_SIBLING_TYPES.has(sibling.type)) {
       break;
     }
     sibling = sibling.previousSibling;
   }
-  return texts.join('\n');
+  return comments;
+}
+
+/**
+ * First match of `re` over {@link precedingCommentSiblings}, searched from the
+ * NEAREST comment outward — a docblock written directly above the declaration
+ * wins over one further up, and an earlier comment is still reached when the
+ * nearest one carries no such tag.
+ */
+function nearestPrecedingCommentMatch(node: SyntaxNode, re: RegExp): RegExpExecArray | null {
+  const comments = precedingCommentSiblings(node);
+  for (let i = comments.length - 1; i >= 0; i--) {
+    const m = re.exec(comments[i].text);
+    if (m !== null) return m;
+  }
+  return null;
+}
+
+/**
+ * Collect comment text from siblings immediately before `fnNode`.
+ * Skips PHP 8+ attribute_list nodes.
+ */
+function collectPrecedingComments(fnNode: SyntaxNode): string {
+  return precedingCommentSiblings(fnNode)
+    .map((comment) => comment.text)
+    .join('\n');
 }
 
 /**
@@ -486,9 +1331,17 @@ function collectPrecedingComments(fnNode: SyntaxNode): string {
  *
  * PHPDoc @param Type $name → `@type-binding.parameter` match (anchored at fn body/return_type).
  * PHPDoc @return Type → `@type-binding.return` match (anchored at fn name).
+ *
+ * The `@param` half emits only what the callable's `PhpDocParamDecision`
+ * allows: a formal parameter, never rebound in the body, in a body without
+ * opaque writes, and not `$this`. The foreach element-type consumer
+ * (`synthesizeForeachBindings`) reads the same decision.
  */
-function synthesizePhpDocBindings(fnNode: SyntaxNode): CaptureMatch[] {
-  if (fnNode.type !== 'method_declaration' && fnNode.type !== 'function_definition') return [];
+function synthesizePhpDocBindings(
+  fnNode: SyntaxNode,
+  docParams: PhpDocParamDecision,
+): CaptureMatch[] {
+  if (!isPhpDocumentedCallable(fnNode)) return [];
 
   const commentBlock = collectPrecedingComments(fnNode);
   if (commentBlock === '') return [];
@@ -501,31 +1354,7 @@ function synthesizePhpDocBindings(fnNode: SyntaxNode): CaptureMatch[] {
   const anchorNode = bodyNode ?? fnNode;
 
   // ── @param annotations ────────────────────────────────────────────────────
-  PHPDOC_PARAM_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  const seenParams = new Set<string>();
-
-  while ((m = PHPDOC_PARAM_RE.exec(commentBlock)) !== null) {
-    const rawType = m[1];
-    const paramName = '$' + m[2];
-    const typeName = normalizePhpDocType(rawType);
-    if (typeName === null) continue;
-    seenParams.add(paramName);
-    out.push({
-      '@type-binding.parameter': nodeToCapture('@type-binding.parameter', anchorNode),
-      '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, paramName),
-      '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, typeName),
-    });
-  }
-
-  // Also check alternate PHPDoc order: @param $name Type
-  PHPDOC_PARAM_ALT_RE.lastIndex = 0;
-  while ((m = PHPDOC_PARAM_ALT_RE.exec(commentBlock)) !== null) {
-    const paramName = '$' + m[1];
-    if (seenParams.has(paramName)) continue; // standard format takes priority
-    const rawType = m[2];
-    const typeName = normalizePhpDocType(rawType);
-    if (typeName === null) continue;
+  for (const [paramName, typeName] of docParams.types) {
     out.push({
       '@type-binding.parameter': nodeToCapture('@type-binding.parameter', anchorNode),
       '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, paramName),
@@ -574,7 +1403,11 @@ function synthesizePhpDocBindings(fnNode: SyntaxNode): CaptureMatch[] {
  *   2. Direct resolution when iterable's env type IS the element type
  *      (because PHPDoc normalizes `User[]` → `User` already).
  */
-function synthesizeForeachBindings(fnNode: SyntaxNode): CaptureMatch[] {
+function synthesizeForeachBindings(
+  fnNode: SyntaxNode,
+  docParams: PhpDocParamDecision,
+  decisions: PhpDocParamDecisions,
+): CaptureMatch[] {
   if (
     fnNode.type !== 'method_declaration' &&
     fnNode.type !== 'function_definition' &&
@@ -586,42 +1419,19 @@ function synthesizeForeachBindings(fnNode: SyntaxNode): CaptureMatch[] {
 
   const out: CaptureMatch[] = [];
 
-  // Build a mini type map from the function's PHPDoc @param annotations.
-  // This is re-parsed here (not cached from synthesizePhpDocBindings) for simplicity;
-  // the cost is negligible given the small comment sizes.
-  const commentBlock = collectPrecedingComments(fnNode);
-  const paramTypeMap = buildParamTypeMap(commentBlock);
+  // `$paramName → elementTypeName`: exactly the tags the callable's one
+  // `PhpDocParamDecision` (memoised per callable) lets type their formal, so
+  // the foreach element type can never resurrect a tag the parameter binding
+  // declined (a rebound `$users`, a doc-drifted name). PHPDoc `User[]` is
+  // already normalized to `User`.
+  const paramTypeMap = docParams.types;
 
   // Walk the function body for foreach_statement nodes.
   const bodyNode = fnNode.childForFieldName('body');
   if (bodyNode === null) return [];
-  collectForeachBindings(bodyNode, fnNode, paramTypeMap, out);
+  collectForeachBindings(bodyNode, fnNode, paramTypeMap, decisions, out);
 
   return out;
-}
-
-/** Build a map of `$paramName → elementTypeName` from PHPDoc @param in a comment block. */
-function buildParamTypeMap(commentBlock: string): Map<string, string> {
-  const map = new Map<string, string>();
-  if (commentBlock === '') return map;
-
-  PHPDOC_PARAM_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = PHPDOC_PARAM_RE.exec(commentBlock)) !== null) {
-    const rawType = m[1];
-    const paramName = '$' + m[2];
-    const typeName = normalizePhpDocType(rawType);
-    if (typeName !== null) map.set(paramName, typeName);
-  }
-  PHPDOC_PARAM_ALT_RE.lastIndex = 0;
-  while ((m = PHPDOC_PARAM_ALT_RE.exec(commentBlock)) !== null) {
-    const paramName = '$' + m[1];
-    if (map.has(paramName)) continue;
-    const rawType = m[2];
-    const typeName = normalizePhpDocType(rawType);
-    if (typeName !== null) map.set(paramName, typeName);
-  }
-  return map;
 }
 
 /**
@@ -631,17 +1441,18 @@ function buildParamTypeMap(commentBlock: string): Map<string, string> {
 function collectForeachBindings(
   node: SyntaxNode,
   fnNode: SyntaxNode,
-  paramTypeMap: Map<string, string>,
+  paramTypeMap: ReadonlyMap<string, string>,
+  decisions: PhpDocParamDecisions,
   out: CaptureMatch[],
 ): void {
   if (node.type === 'foreach_statement') {
-    const synth = synthesizeSingleForeach(node, fnNode, paramTypeMap);
+    const synth = synthesizeSingleForeach(node, fnNode, paramTypeMap, decisions);
     if (synth !== null) out.push(synth);
   }
   for (let i = 0; i < node.childCount; i++) {
     const child = node.child(i);
     if (child !== null) {
-      collectForeachBindings(child, fnNode, paramTypeMap, out);
+      collectForeachBindings(child, fnNode, paramTypeMap, decisions, out);
     }
   }
 }
@@ -656,7 +1467,8 @@ function collectForeachBindings(
 function synthesizeSingleForeach(
   foreachNode: SyntaxNode,
   fnNode: SyntaxNode,
-  paramTypeMap: Map<string, string>,
+  paramTypeMap: ReadonlyMap<string, string>,
+  decisions: PhpDocParamDecisions,
 ): CaptureMatch | null {
   // Collect non-body named children: [iterable, value_or_pair]
   const bodyNode = foreachNode.childForFieldName('body');
@@ -686,6 +1498,9 @@ function synthesizeSingleForeach(
   // Loop variable must be a variable_name
   if (loopVarNode.type !== 'variable_name') return null;
   const loopVarName = loopVarNode.text; // e.g. '$user'
+  // A documented formal whose tag was declined is shadowed in its callable;
+  // an element type for it would type every use of the name in that scope.
+  if (isDeclinedPhpDocParamLocal(foreachNode, loopVarName, decisions)) return null;
 
   // Resolve the element type from the iterable
   let elementType: string | null = null;
@@ -777,8 +1592,20 @@ function findClassPropertyElementType(
   return null;
 }
 
-/** Regex for PHPDoc @var: `@var Type` */
-const PHPDOC_VAR_RE = /@var\s+(\S+)/;
+/**
+ * PHPDoc `@var`, with the optional variable name PHPStan/Psalm allow
+ * (`@var Repo<User> $repo`). `\S+` for the type deliberately: a docblock type is
+ * untyped text and everything past the first space is prose.
+ *
+ * ONE regex for both readings of the tag. The FIELD type
+ * ({@link synthesizePhpDocPropertyBindings}) needs group 2 to tell `@var Repo
+ * $other` from `@var Repo`; the foreach ELEMENT type
+ * ({@link extractPropertyElementType}) ignores it — and since the trailing group
+ * is optional it can never change what group 1 captures, so a second, narrower
+ * copy bought nothing but the chance of the two readings of one annotation
+ * drifting apart.
+ */
+const PHPDOC_VAR_RE = /@var\s+(\S+)(?:\s+\$(\w+))?/;
 
 /**
  * Extract element type from a property_declaration node:
@@ -786,21 +1613,196 @@ const PHPDOC_VAR_RE = /@var\s+(\S+)/;
  * 2. PHP 7.4+ native type field (non-array)
  */
 function extractPropertyElementType(propDecl: SyntaxNode): string | null {
-  // Strategy 1: PHPDoc @var on a preceding comment sibling
-  let sibling = propDecl.previousSibling;
-  while (sibling !== null) {
-    if (sibling.type === 'comment') {
-      const m = PHPDOC_VAR_RE.exec(sibling.text);
-      if (m !== null) return normalizePhpDocType(m[1]);
-    } else if (sibling.isNamed && !SKIP_SIBLING_TYPES.has(sibling.type)) {
-      break;
-    }
-    sibling = sibling.previousSibling;
-  }
+  // Strategy 1: PHPDoc @var on a preceding comment sibling. The `$name` group
+  // is not consulted: an element type is asked for by the ONE foreach that
+  // already named this property, so a mismatched name cannot mis-attribute it.
+  const varTag = nearestPrecedingCommentMatch(propDecl, PHPDOC_VAR_RE);
+  if (varTag !== null) return normalizePhpDocType(varTag[1]);
   // Strategy 2: native type field — skip generic 'array'
   const typeNode = propDecl.childForFieldName('type');
   if (typeNode === null) return null;
   const typeName = typeNode.text.trim();
   if (typeName === 'array' || typeName === '') return null;
   return normalizePhpDocType(typeName);
+}
+
+// ─── PHPDoc @var property synthesis ──────────────────────────────────────────
+
+/**
+ * Container spellings that base-name erasure would turn into a PHANTOM class.
+ *
+ * Erasing `list<User>` to `list` names nothing — PHP has no `list` type — so the
+ * binding could only ever bind a user class that happens to be called `list`,
+ * i.e. exactly the wrong-edge direction. Every OTHER PHPDoc container erases to
+ * a name `normalizePhpType` already rejects as a primitive (`array<int,User>` →
+ * `array`, `iterable<User>` → `iterable`) or to a real class whose methods are
+ * what the field's receiver actually calls (`Collection<User>` → `Collection`,
+ * `Generator<User>` → `Generator`), so this set holds one entry, not a
+ * catalogue.
+ *
+ * Compared CASE-FOLDED, not by listing spellings: a deny-set that must be kept
+ * in sync by vigilance drifts (#2833, the same lesson python/interpret.ts
+ * records for its own reduction).
+ */
+const PHPDOC_PHANTOM_CONTAINER_BASES: ReadonlySet<string> = new Set(['list']);
+
+/**
+ * Erase type ARGUMENTS from a docblock type, leaving the base name:
+ * `Repo<User>` → `Repo`, `Repo<Repo<User>>` → `Repo`, `Repo<User>|null` →
+ * `Repo|null`. Bracket-counting rather than a regex so a nested or
+ * multi-argument spelling reduces in one pass; an unbalanced `<` simply
+ * swallows the tail, which is the declining direction.
+ *
+ * NOT the shared `stripTemplateArguments`, and the difference is the UNION:
+ * that one truncates at the first `<`, so `Repo<User>|null` becomes `Repo` and
+ * the nullability is lost with the arguments. A docblock type is the one place
+ * a union survives to the binding — `interpretPhpTypeBinding` runs
+ * `normalizePhpType` over what this returns, and that is what strips `|null`
+ * exactly as it does for a native `Repo|null` property. So a PHP docblock needs
+ * the arguments gone and the rest of the spelling intact, which is a different
+ * operation and not a candidate for a seventh caller of the shared one.
+ */
+function erasePhpDocTypeArguments(text: string): string {
+  let out = '';
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === '<') depth++;
+    else if (ch === '>') {
+      if (depth > 0) depth--;
+    } else if (depth === 0) out += ch;
+  }
+  return out;
+}
+
+/**
+ * The type name a property's PHPDoc `@var` should bind the FIELD to, or `null`
+ * to decline.
+ *
+ * Two normalizations happen here and nowhere else, and each is forced:
+ *
+ *   1. TYPE-ARGUMENT ERASURE (`Repo<User>` → `Repo`). Every sibling language in
+ *      #2833 lets the as-written spelling reach `TypeRef.rawName` and leaves the
+ *      erasure to `resolveClassBindingForName`. PHP cannot: `normalizePhpType`
+ *      reduces `X<Y>` to `Y` — the CONTAINER-ELEMENT convention, pinned by
+ *      `test/integration/resolvers/php.test.ts` ("normalizePhpType
+ *      ('Collection<User>') must yield 'User', not 'Collection'") because the
+ *      foreach path depends on it. Measured: passing `Repo<User>` through binds
+ *      the field to `User` and `$this->repo->save()` emits `User::save` — a
+ *      WRONG edge, not a missing one. So a field's type arguments are erased
+ *      HERE, before that rule can read them, and the element convention is left
+ *      exactly as it was for `@param` / `@return` / foreach.
+ *
+ *   2. ARRAY DECLINE (`Repo[]` → nothing). A field annotated `Repo[]` holds an
+ *      ARRAY; typing it `Repo` is a wrong field type, and the collision is real
+ *      rather than theoretical — a repository class with a `find` / `filter` /
+ *      `map` method would claim `$this->repos->find(…)`. The element type is
+ *      already extracted separately for the one construct that wants it:
+ *      `extractPropertyElementType` reads the same `@var` for `foreach
+ *      ($this->repos as $r)`. Declining here keeps the two readings of one
+ *      annotation from colliding.
+ *
+ * Everything else is delegated: `interpretPhpTypeBinding` applies the SAME
+ * `normalizePhpType` the native typed property (`private Repo $repo;`) goes
+ * through, so nullable (`?Repo`), null-union (`Repo|null`), intersection,
+ * fully-qualified (`\App\Models\Repo`, kept qualified on purpose — see that
+ * function) and every primitive / `mixed` / `self` / `static` rejection behave
+ * identically for the two spellings by construction, not by duplication.
+ */
+function phpDocPropertyFieldType(rawType: string): string | null {
+  const erased = erasePhpDocTypeArguments(rawType).trim();
+  if (erased === '') return null;
+  // Array-of: declined (see 2 above). Checked AFTER erasure so `Repo<User>[]`
+  // is recognised as an array too.
+  if (erased.endsWith('[]')) return null;
+  if (PHPDOC_PHANTOM_CONTAINER_BASES.has(erased.toLowerCase())) return null;
+  return erased;
+}
+
+/**
+ * Emit the field type-binding a PHPDoc `@var` block declares on one UNTYPED
+ * property declaration (`/** @var Repo *​/ private $repo;`), and record its
+ * anchor id in `anchorIds`.
+ *
+ * PHP's own type story leans on docblocks for everything its native syntax
+ * cannot spell — and generics are exactly that, since `private Repo<User>
+ * $repo;` is a parse error. The native TYPED property already binds via the
+ * `@type-binding.annotation` rule in `query.ts`; measured before this pass, the
+ * docblock form bound NOTHING, so `$this->repo->save()` lost its edge for both
+ * the generic spelling and its non-generic control (#2833).
+ *
+ * The emitted match is byte-identical in SHAPE to what that query rule emits —
+ * `@type-binding.annotation` anchored on the `property_declaration`, with
+ * `@type-binding.name` carrying the `$`-sigilled variable name. That is the
+ * whole design: `interpretPhpTypeBinding` strips the sigil for source
+ * `'annotation'`, `phpBindingScopeFor` places it on the same scope, and the
+ * compound-receiver resolver finds it in `typeBindings` the way it always has.
+ * No resolution-side code changes.
+ *
+ * Declines, each because the annotation cannot be ATTRIBUTED rather than
+ * because the type is unusable:
+ *   - a property that already has a native `type:` — the query rule owns it,
+ *     and a docblock repeating it must not emit a second, competing binding;
+ *   - `private $a, $b;` — one `@var` cannot say which element it types;
+ *   - `@var Repo $other` naming a DIFFERENT property than the one it precedes.
+ */
+function emitPhpDocPropertyBinding(
+  node: SyntaxNode,
+  matches: CaptureMatch[],
+  anchorIds: Set<number>,
+): void {
+  // A native type hint already produces the binding via query.ts.
+  if (node.childForFieldName('type') !== null) return;
+
+  const elements = node.namedChildren.filter(
+    (c): c is SyntaxNode => c !== null && c.type === 'property_element',
+  );
+  if (elements.length !== 1) return;
+  const varNameNode = elements[0].childForFieldName('name') ?? elements[0].firstNamedChild;
+  if (varNameNode === null || varNameNode.type !== 'variable_name') return;
+
+  const raw = findPhpDocVarTag(node);
+  if (raw === null) return;
+  // `@var Repo $other` on `private $repo;` types neither — decline.
+  if (raw.varName !== undefined && '$' + raw.varName !== varNameNode.text) return;
+
+  const typeName = phpDocPropertyFieldType(raw.type);
+  if (typeName === null) return;
+
+  anchorIds.add(node.id);
+  matches.push({
+    '@type-binding.annotation': nodeToCapture('@type-binding.annotation', node),
+    '@type-binding.name': syntheticCapture('@type-binding.name', varNameNode, varNameNode.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', varNameNode, typeName),
+  });
+  // …and the FIELD declaration, which the native rule emits as its own
+  // separate match. Without it the property stays a `@declaration.variable`
+  // named `$repo` — a Variable, not a class-owned member — and the type
+  // binding alone is not enough: measured, `$this->repo->save()` resolved
+  // while `save` was unique to one class and went UNRESOLVED as soon as a
+  // second class declared a `save`, because narrowing a same-named method
+  // needs the receiver's member to be owned. The native typed property
+  // resolved the identical file. The `$` is stripped for the same reason it
+  // is on the native path: PHP stores field names unsigilled so `$obj->repo`
+  // looks up `repo`.
+  matches.push({
+    '@declaration.property': nodeToCapture('@declaration.property', node),
+    '@declaration.name': syntheticCapture(
+      '@declaration.name',
+      varNameNode,
+      varNameNode.text.replace(/^\$/, ''),
+    ),
+  });
+}
+
+/**
+ * The `@var` tag on the comment siblings immediately preceding `propDecl` —
+ * the same chain, the same regex and the same nearest-first order
+ * `extractPropertyElementType` reads the tag through, so the two readings of
+ * one annotation cannot disagree about WHICH annotation they read.
+ */
+function findPhpDocVarTag(
+  propDecl: SyntaxNode,
+): { readonly type: string; readonly varName?: string } | null {
+  const m = nearestPrecedingCommentMatch(propDecl, PHPDOC_VAR_RE);
+  return m === null ? null : { type: m[1], varName: m[2] };
 }

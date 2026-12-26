@@ -53,6 +53,9 @@ export class PhaseMetricsCollector {
       subPhases: [],
       errors: [],
     };
+    // Sample once up front so a phase shorter than the sampling interval still
+    // reports the heap it started from instead of a hard-coded 0.
+    this.sampleMemory();
     this.startMemoryMonitoring();
   }
 
@@ -85,6 +88,7 @@ export class PhaseMetricsCollector {
 
   /** Finalize metrics, stop memory monitoring, and return the snapshot. */
   finalize(): PhaseMetrics {
+    this.sampleMemory(); // capture the end-of-phase heap before stopping the timer
     this.metrics.endTime = Date.now();
     this.metrics.durationMs = this.metrics.endTime - this.metrics.startTime;
     if (this.metrics.durationMs > 0) {
@@ -100,6 +104,7 @@ export class PhaseMetricsCollector {
 
   /** Get the current metrics without finalizing (useful for live dashboards). */
   snapshot(): PhaseMetrics {
+    this.sampleMemory();
     return {
       ...this.metrics,
       endTime: Date.now(),
@@ -108,12 +113,13 @@ export class PhaseMetricsCollector {
     };
   }
 
+  private sampleMemory(): void {
+    this.peakMemory = Math.max(this.peakMemory, process.memoryUsage().heapUsed);
+  }
+
   private startMemoryMonitoring(): void {
     // Sample every 2 seconds — frequent enough to catch peaks, light enough
     // to avoid measurable overhead.
-    this.memoryCheckInterval = setInterval(() => {
-      const usage = process.memoryUsage();
-      this.peakMemory = Math.max(this.peakMemory, usage.heapUsed);
-    }, 2000);
+    this.memoryCheckInterval = setInterval(() => this.sampleMemory(), 2000);
   }
 }

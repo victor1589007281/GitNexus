@@ -28,8 +28,8 @@
  *   - `Scope` nodes for every `Scope` in the tree
  *   - `CONTAINS` edges from parent scope to child scope
  *   - `DEFINES` edges from scope to its `ownedDefs` members
- *   - `IMPORTS` edges from scope to `targetModuleScope` of each finalized
- *     `ImportEdge` that carries one
+ *   - `IMPORTS` edges from scope to each imported module, including targets
+ *     stored in shared wildcard groups
  *
  * Off by default — existing queries that don't know about `Scope` nodes
  * continue to work, and the storage cost is opt-in.
@@ -55,9 +55,11 @@ import type {
   ScopeId,
   SymbolDefinition,
 } from 'gitnexus-shared';
+import { isSelectableImport } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../graph/types.js';
 import type { ScopeResolutionIndexes } from './model/scope-resolution-indexes.js';
-import { yieldControl } from './utils/yield-control.js';
+import { toZeroBasedLine } from './utils/line-base.js';
+import { referenceEdgeKey } from './scope-resolution/graph-bridge/edges.js';
 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
@@ -79,12 +81,7 @@ export interface EmitReferencesInput {
   readonly referenceIndex: ReferenceIndex;
   /** Human-consumable label for the `reason` prefix. Defaults to `'scope-resolution'`. */
   readonly sourceLabel?: string;
-  /** Optional progress callback for long-running emission. */
-  onProgress?: (processed: number, total: number) => void;
 }
-
-const EMIT_BATCH_SIZE = 10_000;
-const EMIT_YIELD_INTERVAL = 50_000;
 
 /**
  * Drain `referenceIndex.bySourceScope` into graph edges.
@@ -92,31 +89,17 @@ const EMIT_YIELD_INTERVAL = 50_000;
  * The scope-tree flush is controlled separately by
  * `INGESTION_EMIT_SCOPES` — callers can run `emitReferencesToGraph`
  * without scope-node emission or layer the two calls as needed.
- *
- * Emits edges in batches (10K) and yields to the event loop every 50K
- * edges so progress callbacks and signal handlers can fire.
  */
-export async function emitReferencesToGraph(input: EmitReferencesInput): Promise<EmitStats> {
-  const { graph, scopes, referenceIndex, onProgress } = input;
+export function emitReferencesToGraph(input: EmitReferencesInput): EmitStats {
+  const { graph, scopes, referenceIndex } = input;
   const sourceLabel = input.sourceLabel ?? 'scope-resolution';
 
   let edgesEmitted = 0;
   let skippedNoCaller = 0;
   let skippedMissingTarget = 0;
-  let processed = 0;
-
-  // Pre-compute total for progress reporting
-  let totalRefs = 0;
-  for (const refs of referenceIndex.bySourceScope.values()) {
-    totalRefs += refs.length;
-  }
-
-  // Batch buffer to reduce per-edge overhead
-  let batch: Parameters<KnowledgeGraph['addRelationship']>[0][] = [];
 
   for (const [fromScope, refs] of referenceIndex.bySourceScope) {
     for (const ref of refs) {
-      processed++;
       const targetDef = scopes.defs.get(ref.toDef);
       if (targetDef === undefined) {
         skippedMissingTarget++;
@@ -127,32 +110,10 @@ export async function emitReferencesToGraph(input: EmitReferencesInput): Promise
         skippedNoCaller++;
         continue;
       }
-      batch.push(buildRelationship(ref, callerId, targetDef, sourceLabel));
-
-      if (batch.length >= EMIT_BATCH_SIZE) {
-        for (const rel of batch) {
-          graph.addRelationship(rel);
-          edgesEmitted++;
-        }
-        batch = [];
-      }
-
-      if (processed % EMIT_YIELD_INTERVAL === 0) {
-        onProgress?.(processed, totalRefs);
-        await yieldControl();
-      }
-    }
-  }
-
-  // Flush remaining batch
-  if (batch.length > 0) {
-    for (const rel of batch) {
-      graph.addRelationship(rel);
+      graph.addRelationship(buildRelationship(ref, callerId, targetDef, sourceLabel));
       edgesEmitted++;
     }
   }
-
-  onProgress?.(processed, totalRefs);
 
   const scopeStats = isScopeEmissionEnabled()
     ? emitScopeGraph({ graph, scopes })
@@ -182,8 +143,8 @@ export function emitScopeGraph(input: {
       properties: {
         name: scope.kind,
         filePath: scope.filePath,
-        startLine: scope.range.startLine,
-        endLine: scope.range.endLine,
+        startLine: toZeroBasedLine(scope.range.startLine),
+        endLine: toZeroBasedLine(scope.range.endLine),
         description: `Scope: ${scope.kind}`,
       } as unknown as Parameters<KnowledgeGraph['addNode']>[0]['properties'],
     });
@@ -214,19 +175,26 @@ export function emitScopeGraph(input: {
     }
   }
 
-  for (const [scopeId, edges] of scopes.imports) {
-    for (const edge of edges) {
-      if (edge.targetModuleScope === undefined) continue;
+  for (const scopeId of scopes.imports.scopes()) {
+    scopes.imports.forEachTarget(scopeId, (targetFile, edge) => {
+      // A group's metadata describes the statement; resolve each target's
+      // module through the shared index without retaining per-file edges.
+      const targetModuleScope =
+        edge.targetModuleScope ??
+        (!isSelectableImport(edge) && edge.linkStatus !== 'unresolved'
+          ? scopes.moduleScopes.get(targetFile)
+          : undefined);
+      if (targetModuleScope === undefined) return;
       graph.addRelationship({
-        id: `rel:imports:${scopeId}->${edge.targetModuleScope}:${edge.localName}`,
+        id: `rel:imports:${scopeId}->${targetModuleScope}:${edge.localName}`,
         sourceId: scopeId,
-        targetId: edge.targetModuleScope,
+        targetId: targetModuleScope,
         type: 'IMPORTS',
         confidence: edge.linkStatus === 'unresolved' ? 0.5 : 1,
         reason: `import ${edge.kind} ${edge.localName}`,
       });
       scopeEdgesEmitted++;
-    }
+    });
   }
 
   return { scopeNodesEmitted, scopeEdgesEmitted };
@@ -296,7 +264,7 @@ function buildRelationship(
   // Other kinds omit `step`.
   const step = ref.kind === 'read' ? 1 : ref.kind === 'write' ? 2 : undefined;
   return {
-    id: `rel:${type}:${callerId}->${targetDef.nodeId}:${ref.atRange.startLine}:${ref.atRange.startCol}`,
+    id: `rel:${referenceEdgeKey(type, callerId, targetDef.nodeId, ref)}`,
     sourceId: callerId,
     targetId: targetDef.nodeId,
     type,
@@ -309,9 +277,14 @@ function buildRelationship(
 
 /**
  * Map a `Reference.kind` to an existing `RelationshipType`. Read/write
- * both fold into `ACCESSES`; `type-reference` + `import-use` both fold
- * into `USES`. This keeps the graph schema additive — no new
+ * both fold into `ACCESSES`; `type-reference`, `import-use`, and `macro`
+ * all fold into `USES`. This keeps the graph schema additive — no new
  * RelationshipType values are introduced by this module.
+ *
+ * `macro` folds into `USES` (not `CALLS`) deliberately: a macro
+ * invocation targets a `Macro` node, not a callable function, so keeping
+ * it out of the `CALLS` keyspace preserves the invariant that `CALLS`
+ * edges denote function/method dispatch.
  */
 function mapKindToType(kind: Reference['kind']): RelationshipType {
   switch (kind) {
@@ -324,6 +297,11 @@ function mapKindToType(kind: Reference['kind']): RelationshipType {
       return 'INHERITS';
     case 'type-reference':
     case 'import-use':
+    case 'macro':
+    // value-ref: function registered as an object-literal property value —
+    // a reference, not an invocation; CALLS are synthesized separately by
+    // the property-dispatch pass (#2437).
+    case 'value-ref':
       return 'USES';
   }
 }

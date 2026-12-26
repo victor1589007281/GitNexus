@@ -77,6 +77,11 @@ export function getSyncLogPath(): string | null {
   return syncLogPath;
 }
 
+/** Whether the synchronous logger currently holds an open file descriptor. */
+export function isSyncLoggerInitialized(): boolean {
+  return syncLogFd !== null;
+}
+
 /**
  * Ensure any buffered sync-log data is flushed to disk.
  *

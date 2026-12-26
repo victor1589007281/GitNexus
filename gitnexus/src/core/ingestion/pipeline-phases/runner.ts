@@ -14,28 +14,42 @@
 
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { isDev } from '../utils/env.js';
-import { PHASE_TIMEOUTS, PHASE_CRITICALITY } from '../pipeline-config.js';
-import { PhaseHealthMonitor } from '../observability/health-monitor.js';
+import { PhaseMetricsCollector } from '../observability/phase-metrics.js';
 import { syncLog } from '../utils/sync-logger.js';
+import { yieldEvery } from '../utils/yield-control.js';
+import { resolvePhaseTimeoutMs, withPhaseTimeout } from '../utils/phase-timeout.js';
 
 import { logger } from '../../logger.js';
+
+function assertUniquePhaseNames(phases: readonly PipelinePhase[]): void {
+  const seen = new Set<string>();
+  for (const phase of phases) {
+    if (seen.has(phase.name)) {
+      throw new Error(`Duplicate phase name: '${phase.name}'`);
+    }
+    seen.add(phase.name);
+  }
+}
+
 /**
  * Validate that the phases form a valid dependency graph (no cycles, all deps present).
  * Returns phases in topological execution order.
+ *
+ * `satisfied` names phases whose results are already available (a deferred
+ * follow-up run over the same context, #3016). Their edges are dropped rather
+ * than validated, because they are resolved by definition.
  */
-function topologicalSort(phases: readonly PipelinePhase[]): PipelinePhase[] {
-  const phaseMap = new Map<string, PipelinePhase>();
-  for (const phase of phases) {
-    if (phaseMap.has(phase.name)) {
-      throw new Error(`Duplicate phase name: '${phase.name}'`);
-    }
-    phaseMap.set(phase.name, phase);
-  }
+function topologicalSort(
+  phases: readonly PipelinePhase[],
+  satisfied: ReadonlySet<string> = new Set(),
+): PipelinePhase[] {
+  assertUniquePhaseNames(phases);
+  const phaseMap = new Map<string, PipelinePhase>(phases.map((p) => [p.name, p]));
 
   // Validate all deps exist
   for (const phase of phases) {
     for (const dep of phase.deps) {
-      if (!phaseMap.has(dep)) {
+      if (!phaseMap.has(dep) && !satisfied.has(dep)) {
         throw new Error(`Phase '${phase.name}' depends on '${dep}', which is not registered`);
       }
     }
@@ -46,8 +60,9 @@ function topologicalSort(phases: readonly PipelinePhase[]): PipelinePhase[] {
   const reverseDeps = new Map<string, string[]>();
 
   for (const phase of phases) {
-    inDegree.set(phase.name, phase.deps.length);
-    for (const dep of phase.deps) {
+    const pendingDeps = phase.deps.filter((dep) => !satisfied.has(dep));
+    inDegree.set(phase.name, pendingDeps.length);
+    for (const dep of pendingDeps) {
       let rev = reverseDeps.get(dep);
       if (!rev) {
         rev = [];
@@ -142,46 +157,34 @@ function findCyclePath(
 }
 
 /**
- * Execute a phase with an optional timeout.
- *
- * For truly CPU-bound synchronous loops the timeout only fires after the event
- * loop regains control; pair with `PhaseHealthMonitor` for hard timeout coverage.
- */
-async function runPhaseWithTimeout<T>(
-  phase: PipelinePhase<T>,
-  ctx: PipelineContext,
-  declaredDeps: ReadonlyMap<string, PhaseResult<unknown>>,
-): Promise<T> {
-  const timeoutMs = PHASE_TIMEOUTS[phase.name];
-  if (!timeoutMs || timeoutMs <= 0) {
-    return phase.execute(ctx, declaredDeps);
-  }
-
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`Phase '${phase.name}' timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    // Ensure the timer doesn't keep the process alive if the phase completes
-    timer.unref?.();
-  });
-
-  return Promise.race([phase.execute(ctx, declaredDeps), timeoutPromise]);
-}
-
-/**
  * Execute a set of pipeline phases in dependency order.
  *
  * @param phases  All phases to execute (order doesn't matter — sorted internally)
  * @param ctx     Shared pipeline context
+ * @param seed    Results of phases that already ran against this same context,
+ *                available to `phases` as dependencies (#3016 deferred derived
+ *                phases). Included in the returned map.
  * @returns       Map of phase name → PhaseResult (all completed phases)
  */
 export async function runPipeline(
   phases: readonly PipelinePhase[],
   ctx: PipelineContext,
+  seed?: ReadonlyMap<string, PhaseResult<unknown>>,
 ): Promise<ReadonlyMap<string, PhaseResult<unknown>>> {
+  // A seeded phase has already run against this context; re-running it would
+  // apply its graph writes a second time. "Already ran" is the whole meaning of
+  // the seed, so honour it here rather than making every caller pre-filter.
+  const satisfied = new Set(seed?.keys() ?? []);
   let sorted: PipelinePhase[];
   try {
-    sorted = topologicalSort(phases);
+    // Duplicate names must be rejected on the caller-supplied list *before*
+    // seed-filtering. Filtering first would drop a seeded duplicate and let
+    // `topologicalSort` see a unique name (#3102).
+    assertUniquePhaseNames(phases);
+    sorted = topologicalSort(
+      phases.filter((p) => !satisfied.has(p.name)),
+      satisfied,
+    );
   } catch (err) {
     // Emit a terminal 'error' progress event for graph-validation failures
     // (cycle detected, duplicate phase, missing dep) so CLI/MCP consumers see
@@ -201,47 +204,15 @@ export async function runPipeline(
     }
     throw err;
   }
-  const results = new Map<string, PhaseResult<unknown>>();
-
-  // ── Checkpoint restore ──────────────────────────────────────────────────
-  if (ctx.checkpointStore) {
-    const checkpoint = await ctx.checkpointStore.load();
-    if (checkpoint) {
-      for (const node of checkpoint.nodes) {
-        ctx.graph.addNode(node);
-      }
-      for (const rel of checkpoint.relationships) {
-        ctx.graph.addRelationship(rel);
-      }
-      for (const [phaseName, rawResult] of checkpoint.results) {
-        const phaseDef = sorted.find((p) => p.name === phaseName);
-        const output =
-          phaseDef?.deserializeOutput && rawResult !== undefined
-            ? phaseDef.deserializeOutput(rawResult.output)
-            : rawResult.output;
-        results.set(phaseName, {
-          phaseName: rawResult.phaseName,
-          output,
-          durationMs: rawResult.durationMs,
-        });
-      }
-      if (isDev) {
-        logger.info(
-          `⏩ Resumed from checkpoint: ${checkpoint.results.size}/${sorted.length} phases already completed`,
-        );
-      }
-    }
-  }
+  const results = new Map<string, PhaseResult<unknown>>(seed);
 
   for (const phase of sorted) {
-    if (results.has(phase.name)) {
-      if (isDev) {
-        logger.info(`⏩ Phase: ${phase.name} (restored from checkpoint)`);
-      }
-      continue;
-    }
-
+    ctx.options?.signal?.throwIfAborted();
     const start = Date.now();
+    // Observability is opt-in: no tracer ⇒ no span, no metrics collector,
+    // no timers. A traced run pays a 2s memory sample per phase.
+    const spanId = ctx.tracer?.startSpan(phase.name);
+    const metrics = ctx.tracer ? new PhaseMetricsCollector(phase.name) : undefined;
 
     if (isDev) {
       logger.info(`▶ Phase: ${phase.name}`);
@@ -256,39 +227,32 @@ export async function runPipeline(
     }
 
     let output: unknown;
-    let failed = false;
-    const isCritical = PHASE_CRITICALITY[phase.name] ?? true;
-    const healthTimeoutMs = phase.name === 'parse' ? 300_000 : 120_000;
-    const healthMonitor = new PhaseHealthMonitor(phase.name, healthTimeoutMs);
-
     try {
-      output = await runPhaseWithTimeout(phase, ctx, declaredDeps);
-      healthMonitor.dispose();
+      // Opt-in cap (GITNEXUS_PHASE_TIMEOUT_MS / GITNEXUS_PHASE_TIMEOUTS); with
+      // nothing configured this is the phase promise itself, no timer.
+      output = await withPhaseTimeout(
+        phase.execute(ctx, declaredDeps),
+        resolvePhaseTimeoutMs(phase.name),
+        phase.name,
+      );
     } catch (err) {
-      healthMonitor.dispose();
-      failed = true;
       const originalMessage = err instanceof Error ? err.message : String(err);
-
-      if (!isCritical) {
-        // Graceful degradation: log the failure and continue with empty output
-        logger.warn(`Phase '${phase.name}' failed (non-critical): ${originalMessage}`);
-        syncLog('pipeline', `Phase '${phase.name}' failed (non-critical): ${originalMessage}`);
-        // Don't emit onProgress here — PipelinePhase type is too narrow for
-        // arbitrary phase names.  Sync log is sufficient for observability.
-        // Store an undefined result so downstream phases see "missing" rather
-        // than throwing.  This matches the shape consumers expect when a phase
-        // is skipped.
-        results.set(phase.name, {
-          phaseName: phase.name,
-          output: undefined,
-          durationMs: Date.now() - start,
-        });
-        continue;
-      }
-
       const wrapped = new Error(`Phase '${phase.name}' failed: ${originalMessage}`, {
         cause: err,
       });
+
+      // Stop the metrics collector's memory sampler on the failure path too —
+      // the snapshot is not attached to a result, but the timer must not leak.
+      metrics?.recordError(originalMessage, false);
+      metrics?.finalize();
+
+      if (spanId) {
+        ctx.tracer?.addTag(spanId, 'status', 'error');
+        ctx.tracer?.addTag(spanId, 'error', originalMessage);
+        ctx.tracer?.addTag(spanId, 'durationMs', Date.now() - start);
+        ctx.tracer?.endSpan(spanId);
+      }
+      syncLog('pipeline', `Phase '${phase.name}' failed: ${originalMessage}`);
 
       // Emit a terminal 'error' progress event so CLI/MCP consumers see the failure
       // before the rejection propagates. Best-effort: a throwing handler must not
@@ -312,22 +276,24 @@ export async function runPipeline(
       phaseName: phase.name,
       output,
       durationMs,
+      metrics: metrics?.finalize(),
     });
+
+    if (spanId) {
+      ctx.tracer?.addTag(spanId, 'status', 'ok');
+      ctx.tracer?.addTag(spanId, 'durationMs', durationMs);
+      ctx.tracer?.endSpan(spanId);
+    }
 
     if (isDev) {
       logger.info(`✓ Phase: ${phase.name} (${durationMs}ms)`);
     }
     syncLog('pipeline', `Phase '${phase.name}' completed in ${durationMs}ms`);
 
-    if (ctx.checkpointStore) {
-      const serialized = phase.serializeOutput ? phase.serializeOutput(output) : output;
-      try {
-        await ctx.checkpointStore.savePhase(phase.name, serialized, durationMs, ctx.graph);
-      } catch (saveErr) {
-        const msg = saveErr instanceof Error ? saveErr.message : String(saveErr);
-        logger.warn(`Checkpoint save failed for phase '${phase.name}': ${msg}`);
-      }
-    }
+    // Traced runs yield between phases so progress callbacks, signal handlers,
+    // and log consumers observe each boundary even when the phases themselves
+    // are long synchronous loops. Untraced runs keep today's tight scheduling.
+    if (spanId) await yieldEvery(1);
   }
 
   return results;

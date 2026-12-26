@@ -24,23 +24,14 @@ export function buildPopulatedMethodDispatch(
   mroByDefId: ReadonlyMap<string, readonly string[]>,
   extendsOnlyMroByDefId?: ReadonlyMap<string, readonly string[]>,
 ): MethodDispatchIndex {
-  const mroWithSelfByDefId = new Map<string, readonly string[]>();
-  for (const [ownerId, ancestors] of mroByDefId) {
-    mroWithSelfByDefId.set(ownerId, Object.freeze([ownerId, ...ancestors]));
-  }
-
   const base: MethodDispatchIndex = {
     mroByOwnerDefId: mroByDefId,
     implsByInterfaceDefId: new Map(),
-    mroWithSelfByOwnerDefId: mroWithSelfByDefId,
     mroFor(ownerDefId) {
       return mroByDefId.get(ownerDefId) ?? EMPTY_DEFS;
     },
     implementorsOf() {
       return EMPTY_DEFS;
-    },
-    mroWithSelf(ownerDefId) {
-      return mroWithSelfByDefId.get(ownerDefId) ?? EMPTY_DEFS;
     },
   };
   if (extendsOnlyMroByDefId !== undefined) {
